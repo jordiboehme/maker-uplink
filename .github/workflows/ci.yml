@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the tree
+    outputs:
+      boards: ${{ steps.boards.outputs.ids }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python3 -m unittest discover -s tests
+      - run: shellcheck scripts/*.sh
+      - name: List the boards
+        id: boards
+        run: echo "ids=$(jq -c '[.[].id]' boards/boards.json)" >>"$GITHUB_OUTPUT"
+
+  # Every board, also the ones that are not part of a release yet.
+  firmware:
+    name: firmware (${{ matrix.board }})
+    needs: test
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the tree
+    strategy:
+      fail-fast: false
+      matrix:
+        board: ${{ fromJSON(needs.test.outputs.boards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      # The toolchain ESPHome downloads. The release never uses this cache.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/esphome
+          key: esphome-${{ hashFiles('requirements.txt') }}
+      - run: pip install -r requirements.txt
+      - env:
+          BOARD: ${{ matrix.board }}
+        run: scripts/build.sh "$BOARD" 0.0.0-dev build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: firmware-${{ matrix.board }}
+          path: build/
+          retention-days: 7
+
+  workflows:
+    name: workflows
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the tree
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: devops-actions/actionlint@1127887bc5b38beddaafc906b5f293430ef6d255 # v2.0.1
+      - uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: 1.31.1
+          advanced-security: false

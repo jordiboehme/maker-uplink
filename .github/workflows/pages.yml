@@ -1,0 +1,58 @@
+name: Pages
+
+# Builds https://uplink.flatcraft.diy from web/ and the latest release. The
+# firmware is served from here, because a browser may not load GitHub's
+# release downloads from another site. Until there is a full release, the newest
+# pre-release is used.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - 'boards/boards.json'
+      - 'scripts/site_builder.py'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read # check out the tree and read the latest release
+      pages: write # publish the Pages deployment
+      id-token: write # the OIDC token deploy-pages uses to prove where the artifact came from
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - name: Build the website
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          newest() { gh release list --exclude-drafts "$@" --limit 1 --json tagName --jq '.[0].tagName // empty'; }
+          tag=$(newest --exclude-pre-releases)
+          [ -n "$tag" ] || tag=$(newest)
+          if [ -n "$tag" ]; then
+            gh release download "$tag" --dir release
+            python3 scripts/site_builder.py --out _site --release release --version "${tag#v}"
+          else
+            python3 scripts/site_builder.py --out _site
+          fi
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
