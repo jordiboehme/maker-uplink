@@ -12,6 +12,8 @@ on:
       - 'boards/boards.json'
       - 'scripts/site_builder.py'
       - '.github/workflows/pages.yml'
+  release:
+    types: [published, edited, deleted]
   workflow_dispatch:
 
 permissions: {}
@@ -36,6 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: main # a release event runs on its tag, the site always comes from main
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Build the website
         env:

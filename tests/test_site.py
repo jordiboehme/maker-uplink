@@ -75,8 +75,9 @@ class RepositoryTest(unittest.TestCase):
 
     def test_amazon_links_carry_the_tag_and_are_marked(self):
         for line in (ROOT / "README.md").read_text().splitlines():
-            if "amazon." in line:
+            if "amazon.de/" in line:
                 self.assertIn("?tag=liinpi-21", line)
+            if "amazon.de/" in line or "amzn.to/" in line or "amzn.eu/" in line:
                 self.assertIn("(ad)", line)
 
 

@@ -17,7 +17,9 @@ Your cutting plotter has a USB port. Your computer is in another room. Maker Upl
 
 > **It can't cut yet.** The firmware does Wi-Fi setup, Home Assistant and updates today. The connection to the plotter comes next. The first machine will be the Silhouette Cameo 2.
 
-## What works today
+## What's in the firmware today
+
+This is fresh: it builds, but it hasn't run on a real board yet.
 
 - **Install from the browser:** open [uplink.flatcraft.diy](https://uplink.flatcraft.diy), plug in the board and click install. No tools needed.
 - **Wi-Fi setup:** right after the install in the browser, or later with your phone on the box's own Wi-Fi "Maker Uplink Setup".
@@ -41,7 +43,7 @@ Please wait with ordering if you only want to cut: the box can't do that yet. Th
 | Main board | ESP32-S3-N16R8 with **two** USB-C ports, 16 MB flash and 8 MB PSRAM | [Amazon.de, pack of 2](https://www.amazon.de/dp/B0D1CBV999?tag=liinpi-21) (ad) |
 | Cable to the plotter | USB-C to USB-B, USB 2.0, short (0.5 m is plenty) | [Amazon.de, 0.5 m](https://www.amazon.de/dp/B09YHGRHD7?tag=liinpi-21) (ad) |
 | Power | Any good USB charger with 5 V and at least 1 A, plus a USB-C **data** cable (you need the data lines for the install) | You probably have one |
-| Recorder board (optional, later) | Seeed Studio XIAO ESP32-S3, the version without camera is enough | [Seeed Studio](https://www.seeedstudio.com/XIAO-ESP32S3-p-5627.html), [The Pi Hut](https://thepihut.com/products/seeed-studio-xiao-esp32s3) |
+| Recorder board (optional, later) | Seeed Studio XIAO ESP32-S3, the version without camera is enough | [The Pi Hut](https://thepihut.com/products/seeed-studio-xiao-esp32s3) |
 | Enclosure | STL files for 3D printing are planned | Not there yet |
 
 Links marked with (ad) are affiliate links: if you buy through them I earn a bit, which supports the project. It's not more expensive for you. As an Amazon Associate I earn from qualifying purchases.
