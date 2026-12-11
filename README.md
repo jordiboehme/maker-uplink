@@ -15,7 +15,7 @@
 
 > "...the way I like to arrange my tools is what I call first-order retrievability, and I don't have to move anything out of the way to get to a mission-critical tool..."
 >
-> - Adam Savage ([Strange Loop, 2017](https://thestrangeloop.com/transcript-savage.html))
+> - [Adam Savage](https://thestrangeloop.com/transcript-savage.html)
 
 First-order retrievability means: the tool you need is right there, nothing is in the way. A cutting plotter makes that hard. It works best near the mats, the vinyl and some free space, but the USB cable wants it next to the computer.
 
