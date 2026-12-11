@@ -1,0 +1,90 @@
+# ESP32-S3-N16R8 development board with two USB-C ports (DevKitC-1 style).
+# Serial port: power, installing and logs. OTG port: the machine.
+substitutions:
+  board_id: esp32-s3-n16r8
+
+packages:
+  base: !include ../firmware/base.yaml
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  hardware_uart: UART0   # the S3 default shares its pins with the OTG port
+
+wifi:
+  on_connect:
+    - script.execute: led_connected
+  on_disconnect:
+    - script.execute: led_searching
+
+esphome:
+  on_boot:
+    priority: -100
+    then:
+      - if:
+          condition:
+            not: wifi.connected
+          then:
+            - script.execute: led_searching
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    pin: GPIO48
+    chipset: WS2812
+    channel_colors: GRB
+    num_leds: 1
+    internal: true
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+    effects:
+      - pulse:
+          name: breathing
+          transition_length: 1s
+          update_interval: 1s
+          min_brightness: 5%
+          max_brightness: 40%
+
+script:
+  # White breathing: no Wi-Fi.
+  - id: led_searching
+    mode: restart
+    then:
+      - script.stop: led_connected
+      - light.turn_on:
+          id: status_led
+          effect: breathing
+          red: 100%
+          green: 100%
+          blue: 100%
+  # Green for three seconds: connected. Then off.
+  - id: led_connected
+    mode: restart
+    then:
+      - script.stop: led_searching
+      - light.turn_on:
+          id: status_led
+          effect: none
+          brightness: 40%
+          red: 0%
+          green: 100%
+          blue: 0%
+      - delay: 3s
+      - light.turn_off: status_led
+
+binary_sensor:
+  # The BOOT button. Do not hold it while plugging in.
+  - platform: gpio
+    name: Button
+    pin:
+      number: GPIO0
+      mode: INPUT_PULLUP
+      inverted: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on_off: 20ms

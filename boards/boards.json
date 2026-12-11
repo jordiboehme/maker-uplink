@@ -1,0 +1,18 @@
+[
+  {
+    "id": "esp32-s3-n16r8",
+    "name": "ESP32-S3-N16R8",
+    "description": "The development board with two USB-C ports, 16 MB flash and 8 MB PSRAM.",
+    "port": "Use the port marked COM or UART, not the one marked USB or OTG.",
+    "chip": "ESP32-S3",
+    "release": true
+  },
+  {
+    "id": "xiao-esp32s3",
+    "name": "Seeed Studio XIAO ESP32-S3",
+    "description": "Planned as the recorder add-on.",
+    "port": "The board has one port.",
+    "chip": "ESP32-S3",
+    "release": false
+  }
+]

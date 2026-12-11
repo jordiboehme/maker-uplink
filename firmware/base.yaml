@@ -1,0 +1,72 @@
+# What every Maker Uplink box has, whatever the board.
+substitutions:
+  version: "0.0.0-dev"
+  board_id: "unknown"
+  update_source: "https://uplink.flatcraft.diy/firmware/${board_id}/manifest.json"
+
+esphome:
+  name: maker-uplink
+  friendly_name: Maker Uplink
+  name_add_mac_suffix: true   # so two boxes on one network get along
+  min_version: 2026.11.2
+  build_path: build/${board_id}
+  project:
+    name: jordiboehme.maker-uplink
+    version: ${version}
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [maker_uplink]
+
+logger:
+  level: INFO
+
+# Wi-Fi details are never part of the firmware. People enter them in the
+# browser over USB (Improv) or on the page of the setup hotspot.
+wifi:
+  reboot_timeout: 0s   # never restart on its own, a machine may be working
+  ap:
+    ssid: "Maker Uplink Setup"
+captive_portal:
+improv_serial:
+
+api:
+  reboot_timeout: 0s   # works without Home Assistant, so never restart for it
+  encryption:          # no key in the firmware; one can be set on the box later
+
+http_request:
+  timeout: 15s
+
+ota:
+  - platform: http_request
+
+maker_uplink:
+
+update:
+  # Looks for a new version. Internal: people use the one below.
+  - platform: http_request
+    id: update_checker
+    internal: true
+    source: ${update_source}
+  - platform: maker_uplink
+    name: Firmware
+    checker_id: update_checker
+
+button:
+  - platform: restart
+    name: Restart
+    entity_category: config
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: IP address
+      entity_category: diagnostic
+
+sensor:
+  - platform: wifi_signal
+    name: Wi-Fi signal
+    entity_category: diagnostic
+    update_interval: 60s

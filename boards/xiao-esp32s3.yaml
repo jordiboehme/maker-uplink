@@ -1,0 +1,14 @@
+# Seeed Studio XIAO ESP32-S3. Planned as the recorder add-on.
+# Test-built only: it has no job yet, so it is not part of a release.
+substitutions:
+  board_id: xiao-esp32s3
+
+packages:
+  base: !include ../firmware/base.yaml
+
+esp32:
+  board: seeed_xiao_esp32s3
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
