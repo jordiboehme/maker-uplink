@@ -1,0 +1,22 @@
+# Wi-Fi details and keys. Never commit them.
+secrets.yaml
+*.secrets.yaml
+
+# Builds
+.esphome/
+/build/
+/_site/
+*.bin
+*.elf
+
+# Python and editors
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+.idea/
+.vscode/
+
+# Local notes
+/AGENTS.md
+/docs/superpowers/
