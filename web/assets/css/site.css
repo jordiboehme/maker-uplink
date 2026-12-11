@@ -255,6 +255,21 @@ section { padding: 88px 0; }
 .step p { color: var(--text-dim); margin: 0; font-size: 0.98rem; }
 .step-note { margin-top: 18px; color: var(--text-dim); font-size: 0.95rem; }
 
+/* ---------- Quote ---------- */
+.quote {
+  margin: 0; padding: 28px 30px; background: var(--mat); color: var(--mat-text); border-radius: var(--radius);
+  position: relative; font-size: 1.25rem; line-height: 1.45;
+  background-image: linear-gradient(rgba(127, 224, 210, 0.08) 1px, transparent 1px), linear-gradient(90deg, rgba(127, 224, 210, 0.08) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+.quote blockquote { margin: 0; }
+.quote blockquote p { margin: 0 0 14px; font-weight: 600; }
+.quote figcaption { font-family: var(--mono); font-size: 0.85rem; color: var(--mat-line); }
+.quote .quote-after { margin: 18px 0 0; padding-top: 14px; border-top: 1px dashed rgba(127, 224, 210, 0.35); font-size: 1rem; }
+.quote cite { font-style: normal; }
+.quote { max-width: 760px; }
+.quote cite a { color: inherit; }
+
 /* ---------- This page ---------- */
 @media (max-width: 1000px) { .steps { grid-template-columns: repeat(2, 1fr); } }
 @media (max-width: 600px) { .steps { grid-template-columns: 1fr; } section { padding: 60px 0; } }

@@ -1,6 +1,6 @@
 <p align="center"><img src="web/assets/img/mark.svg" width="96" alt=""></p>
 <h1 align="center">Maker Uplink</h1>
-<p align="center">A small box that connects your USB cutting plotter to the Wi-Fi.</p>
+<p align="center">Every machine has its home. It doesn't have to be next to your computer.</p>
 <p align="center">
   <a href="https://uplink.flatcraft.diy">Install</a> ·
   <a href="#parts-list">Parts list</a> ·
@@ -13,7 +13,13 @@
   <a href="https://ko-fi.com/V7V31T6CL9"><img src="https://img.shields.io/badge/Ko--fi-support-FF5E5B" alt="Support on Ko-fi"></a>
 </p>
 
-Your cutting plotter has a USB port. Your computer is in another room. Maker Uplink is a small ESP32 board that sits next to the machine and will let [FlatCraft](https://flatcraft.diy) cut over Wi-Fi.
+> "I don't have to move anything out of the way to get to a mission-critical tool."
+>
+> - Adam Savage on how he arranges his shop ([Strange Loop, 2017](https://thestrangeloop.com/transcript-savage.html))
+
+A good shop gives every tool a place where it works best. For a cutting plotter that's near the mats, the vinyl and some free space. Then comes the USB cable and says: next to the computer, please.
+
+Maker Uplink removes that cable. It's a small ESP32 board that plugs into your cutting plotter and will let [FlatCraft](https://flatcraft.diy) cut over Wi-Fi. The machine stays, the job travels.
 
 > **It can't cut yet.** The firmware does Wi-Fi setup, Home Assistant and updates today. The connection to the plotter comes next. The first machine will be the Silhouette Cameo 2.
 
