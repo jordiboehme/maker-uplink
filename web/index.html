@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Maker Uplink - install the firmware</title>
+  <meta name="description" content="Maker Uplink is a small open-source box that connects a USB cutting plotter to your Wi-Fi. Install the firmware from your browser.">
+  <link rel="canonical" href="https://uplink.flatcraft.diy/">
+  <meta name="color-scheme" content="light dark">
+  <script src="assets/js/theme.js"></script>
+  <link rel="icon" href="assets/img/mark.svg" type="image/svg+xml">
+  <link rel="preload" href="assets/fonts/IBMPlexSans-Regular-Latin1.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="assets/css/site.css">
+  <script type="module" src="assets/js/page.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="#main"><img src="assets/img/mark.svg" width="32" height="32" alt=""><span>Maker Uplink</span></a>
+      <nav class="nav" aria-label="Main" style="display:flex;position:static;flex-direction:row;padding:0;border:0;background:none">
+        <a href="https://github.com/jordiboehme/maker-uplink">GitHub</a>
+      </nav>
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch the theme" title="Switch the theme">
+        <svg class="icon icon-sun" aria-hidden="true"><use href="assets/icons/lucide.svg#sun"/></svg>
+        <svg class="icon icon-moon" aria-hidden="true"><use href="assets/icons/lucide.svg#moon"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero mat-bg" aria-labelledby="title">
+      <div class="wrap">
+        <p class="eyebrow">Firmware for a small Wi-Fi box</p>
+        <h1 id="title">Your plotter phones home. <span class="accent">Wirelessly.</span></h1>
+        <p class="lead">Maker Uplink is a small box that plugs into the USB port of your cutting plotter. It will let <a href="https://flatcraft.diy">FlatCraft</a> cut over Wi-Fi, without a computer next to the machine.</p>
+        <div class="status">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v5M12 16.5v.5M10.3 3.9 2.4 17.6A2 2 0 0 0 4.1 20.6h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>
+          <p><strong>It can't cut yet.</strong> This early firmware does Wi-Fi setup, Home Assistant and updates. The plotter part comes next.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="alt" aria-labelledby="install-title">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="install-title">Install the firmware</h2>
+          <p class="lead">No tools to download. Your browser writes the firmware to the board over USB.</p>
+        </div>
+        <div class="panel">
+          <p id="install-loading">Looking for the latest version...</p>
+          <noscript><p>The installer needs JavaScript. You can also get the files from the <a href="https://github.com/jordiboehme/maker-uplink/releases">releases on GitHub</a>.</p></noscript>
+          <p id="install-none" hidden><strong>No firmware yet.</strong> The first version isn't released. Watch <a href="https://github.com/jordiboehme/maker-uplink">the project on GitHub</a> to hear about it.</p>
+          <p id="install-failed" hidden><strong>That didn't load.</strong> Reload the page, or get the files from the <a href="https://github.com/jordiboehme/maker-uplink/releases">releases on GitHub</a>.</p>
+          <div id="install-ready" hidden>
+            <fieldset class="boards" id="boards"><legend>Pick your board</legend></fieldset>
+            <esp-web-install-button>
+              <button class="btn btn-primary" slot="activate" type="button">Install version <span id="version"></span></button>
+              <p slot="unsupported"><strong>This browser can't talk to USB boards.</strong> Please open this page in Chrome, Edge or Firefox on a computer.</p>
+              <p slot="not-allowed"><strong>The installer needs a secure connection.</strong> Please open this page with https.</p>
+            </esp-web-install-button>
+            <p class="small"><a id="notes" href="#">What's new</a> · <a id="source" href="#">Source code of this version</a></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="steps-title">
+      <div class="wrap">
+        <div class="section-head"><h2 id="steps-title">Three steps</h2></div>
+        <ol class="steps three">
+          <li class="step"><span class="step-num">01</span><h3>Plug in the board</h3><p>Use a USB cable that carries data, not only power. The board has two ports: take the one marked COM or UART.</p></li>
+          <li class="step"><span class="step-num">02</span><h3>Click install</h3><p>Pick the board in the browser's list (often called "USB Single Serial") and wait for the progress bar. It takes a minute or two.</p></li>
+          <li class="step"><span class="step-num">03</span><h3>Enter your Wi-Fi</h3><p>The browser asks for it right after the install. The details go straight to the board. They are never sent to us.</p></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="alt" aria-labelledby="help-title">
+      <div class="wrap">
+        <div class="section-head"><h2 id="help-title">Something went wrong?</h2></div>
+        <ul class="plain">
+          <li><strong>The board isn't in the list:</strong> try another cable first. Many USB cables only charge.</li>
+          <li><strong>The install doesn't start:</strong> hold the BOOT button, press RESET once, let go of BOOT and try again.</li>
+          <li><strong>You missed the Wi-Fi step:</strong> connect your phone to the Wi-Fi "Maker Uplink Setup". A page opens where you pick your network.</li>
+          <li><strong>The light breathes white:</strong> the box has no Wi-Fi. It turns green for a moment when it's connected.</li>
+          <li><strong>The light stays dark:</strong> on some boards the light only works after you close the solder pad marked RGB. Everything else works without it.</li>
+        </ul>
+        <p>Still stuck? <a href="https://github.com/jordiboehme/maker-uplink/issues">Open an issue</a>.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>Maker Uplink is free software (GPL-3.0) built on <a href="https://esphome.io">ESPHome</a>. The installer is <a href="https://esphome.github.io/esp-web-tools/">ESP Web Tools</a>. Fonts: IBM Plex. Icons: Lucide.</p>
+      <p>This page sets no cookies and loads nothing from other servers.</p>
+      <p>Made for fellow makers by <a href="https://github.com/jordiboehme">Jordi B&ouml;hme</a>.</p>
+    </div>
+  </footer>
+</body>
+</html>
