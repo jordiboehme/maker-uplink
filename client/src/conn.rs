@@ -53,6 +53,10 @@ const READ_POLL: Duration = Duration::from_secs(1);
 /// later of the last frame it got and this time. Keepalive pings and other
 /// JSON requests do not count: a write of a few bytes goes into the socket
 /// buffer even when the box is gone.
+/// The socket send buffer, in bytes. It bounds how much written data can
+/// still be on its way to the box when a write ends.
+const SEND_BUFFER: usize = 64 * 1024;
+
 struct WriteClock {
     start: Instant,
     /// Nanoseconds after `start`; 0 means never.
@@ -299,6 +303,10 @@ impl Connection {
             }
         })?;
         stream.set_nodelay(true)?;
+        // A small send buffer: when a write ends, the bytes are close to the
+        // box. Then the time without a frame from the box counts from about
+        // the moment the box got the data, even on a slow link.
+        socket2::SockRef::from(&stream).set_send_buffer_size(SEND_BUFFER)?;
         let set_timeouts = |s: &TcpStream| -> Result<(), ClientError> {
             let left = remaining(deadline)?;
             s.set_read_timeout(Some(left))?;

@@ -538,18 +538,19 @@ fn upload_one_chunk(conn: &Connection, p: &maker_uplink_client::chunks::Prepared
 
 #[test]
 fn long_chunk_on_a_slow_link_is_not_a_dead_link() {
-    // About 100 frames at 30 ms each: the box is silent for about 3 s while
-    // the app still writes. That is twice the read timeout. The read timeout
-    // still leaves the box time to unpack and hash 6 MB in a debug build.
-    let (fb, conn) = slow_link(Duration::from_millis(30), Duration::from_millis(1500));
-    let run = noise_run(6 << 20);
+    // About 20 frames at 200 ms each: the box is silent for about 4 s while
+    // the app still writes. That is more than twice the read timeout. The
+    // chunk is small, so the box needs little time to unpack and hash it,
+    // even on a slow CI runner in a debug build.
+    let (fb, conn) = slow_link(Duration::from_millis(200), Duration::from_millis(1500));
+    let run = noise_run(1_300_000);
     let p = prepare_run(&run, Framing::Gpgl, 16 << 20, 16 << 20).unwrap();
     assert_eq!(p.chunks.len(), 1);
-    assert!(p.chunks[0].packed.len() > 90 * 65518);
+    assert!(p.chunks[0].packed.len() > 18 * 65518);
     upload_one_chunk(&conn, &p);
     let started = std::time::Instant::now();
     assert!(!conn.send_chunk("r1", &p.chunks[0], T).unwrap());
-    assert!(started.elapsed() > Duration::from_millis(2500));
+    assert!(started.elapsed() > Duration::from_millis(3500));
     drop(fb);
 }
 

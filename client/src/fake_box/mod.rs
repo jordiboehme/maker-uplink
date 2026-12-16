@@ -141,7 +141,7 @@ impl FakeBox {
     /// Start listening. The plotter is plugged in and the box is `idle`; the
     /// pairing window is closed.
     pub fn start(cfg: FakeBoxConfig) -> io::Result<FakeBox> {
-        let listener = TcpListener::bind(cfg.addr)?;
+        let listener = bind_small_window(cfg.addr)?;
         let addr = listener.local_addr()?;
         let machine = Machine::new(&cfg, Instant::now());
         let shared = Arc::new(Shared::new(machine, cfg.idle_close, cfg.slot_bytes));
@@ -362,4 +362,18 @@ impl Drop for FakeBox {
             let _ = driver.join();
         }
     }
+}
+
+/// A listener whose connections have a small receive buffer, like the TCP
+/// window of a real box. It is set before `listen`, so every accepted
+/// connection starts with it and data does not wait in a big kernel buffer
+/// while the fake reads slowly.
+fn bind_small_window(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+    socket.set_reuse_address(true)?;
+    socket.set_recv_buffer_size(64 * 1024)?;
+    socket.bind(&addr.into())?;
+    socket.listen(16)?;
+    Ok(socket.into())
 }
