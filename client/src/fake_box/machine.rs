@@ -55,6 +55,9 @@ pub(crate) enum ChunkData {
     Bytes(Vec<u8>),
     /// `packed_size` was above `slot_bytes`; the frames were not kept.
     TooLarge,
+    /// A frame was not full (65518 bytes) and not the last, or the last did
+    /// not hold the rest. The frames were not kept.
+    BadFrames,
 }
 
 struct ConnInfo {
@@ -804,6 +807,9 @@ impl Machine {
         let Some(run) = self.run.as_ref().filter(|r| r.id == run_id) else {
             return error(req, "unknown_run", "The box has no run with this id.");
         };
+        if index >= run.chunks_total {
+            return error(req, "bad_request", "The run has no chunk with this index.");
+        }
         if index < run.next {
             self.duplicates += 1;
             let mut m = ok(req);
@@ -819,9 +825,6 @@ impl Machine {
                 "state",
                 &format!("The box wants chunk {} next.", run.next),
             );
-        }
-        if index >= run.chunks_total {
-            return error(req, "bad_request", "The run has no chunk with this index.");
         }
         if run.slots.len() >= SLOTS {
             return error(req, "state", "No slot is free. Wait for want.");

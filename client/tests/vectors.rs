@@ -111,6 +111,15 @@ fn bad_intros_are_errors() {
     assert!(AppIntro::decode(&unhex("4d4b55500101101112131415161718191a1b1c1d1e1f00")).is_err());
     // unknown status
     assert!(BoxIntro::decode(&unhex("4d4b555009010101")).is_err());
+    // versions not strictly ascending
+    for versions in ["0201", "0101"] {
+        let bytes = unhex(&format!("4d4b555002{versions}101112131415161718191a1b1c1d1e1f"));
+        assert_eq!(
+            AppIntro::decode(&bytes),
+            Err(WireError::BadVersions),
+            "{versions}"
+        );
+    }
 }
 
 #[test]

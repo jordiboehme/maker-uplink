@@ -423,6 +423,18 @@ impl Connection {
         self.call(obj, &[], timeout)
     }
 
+    /// Send a raw JSON object as a request, followed by these data frames as
+    /// they are. `req` is added. For tests of the box's frame rules only.
+    #[doc(hidden)]
+    pub fn request_with_frames(
+        &self,
+        obj: Map<String, Value>,
+        frames: &[&[u8]],
+        timeout: Duration,
+    ) -> Result<Map<String, Value>, ClientError> {
+        self.call(obj, frames, timeout)
+    }
+
     /// Send one chunk: the `chunk` request, then its data frames. Waits until
     /// the box checked it. Gives `true` when the box already had it.
     pub fn send_chunk(
@@ -431,6 +443,13 @@ impl Connection {
         chunk: &Chunk,
         timeout: Duration,
     ) -> Result<bool, ClientError> {
+        // Raw deflate is never empty, so this is a chunk made by hand. The box
+        // takes no empty data frame and no chunk without one.
+        if chunk.packed.is_empty() {
+            return Err(ClientError::Protocol(
+                "A chunk has no packed bytes.".into(),
+            ));
+        }
         let req = Request::Chunk {
             run_id: run_id.to_string(),
             index: chunk.index,
@@ -438,7 +457,9 @@ impl Connection {
             packed_size: chunk.packed.len() as u64,
             sha256: hex(&chunk.sha256),
         };
-        let answer = self.call(request_object(&req), &chunk.packed, timeout)?;
+        // Every frame is full (65518 bytes) except the last.
+        let frames: Vec<&[u8]> = chunk.packed.chunks(MAX_DATA).collect();
+        let answer = self.call(request_object(&req), &frames, timeout)?;
         Ok(answer
             .get("duplicate")
             .and_then(Value::as_bool)
@@ -459,7 +480,7 @@ impl Connection {
     fn call(
         &self,
         mut obj: Map<String, Value>,
-        data: &[u8],
+        frames: &[&[u8]],
         timeout: Duration,
     ) -> Result<Map<String, Value>, ClientError> {
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -490,10 +511,9 @@ impl Connection {
                 }
                 p.waiters.insert(req, tx);
             }
-            let sent = w.send(&plaintext).and_then(|()| {
-                data.chunks(MAX_DATA)
-                    .try_for_each(|d| w.send(&data_plain(d)))
-            });
+            let sent = w
+                .send(&plaintext)
+                .and_then(|()| frames.iter().try_for_each(|d| w.send(&data_plain(d))));
             if sent.is_err() {
                 // A cut frame breaks the stream: send nothing more.
                 w.broken = true;

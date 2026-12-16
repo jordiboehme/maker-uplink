@@ -396,20 +396,32 @@ fn read_chunk_data(shared: &Shared, reader: &mut Reader<'_>, packed: u64) -> Opt
     });
     let mut data = Vec::new();
     let mut sizes = Vec::new();
+    // Every frame is full except the last, which holds the rest. So no frame
+    // is empty.
+    let mut layout_ok = true;
     for i in 0..frames {
         if drop_after == Some(i as usize) {
             return None;
         }
+        // A JSON frame here ends the connection.
         let Some(Plain::Data(d)) = reader.next() else {
             return None;
         };
+        let want = if i + 1 < frames {
+            MAX_DATA as u64
+        } else {
+            packed - MAX_DATA as u64 * (frames - 1)
+        };
+        layout_ok &= d.len() as u64 == want;
         sizes.push(d.len());
-        if keep {
+        if keep && layout_ok {
             data.extend_from_slice(&d);
         }
     }
     shared.with(|inner| inner.hooks.last_chunk_frames = sizes);
-    Some(if keep {
+    Some(if !layout_ok {
+        ChunkData::BadFrames
+    } else if keep {
         ChunkData::Bytes(data)
     } else {
         ChunkData::TooLarge

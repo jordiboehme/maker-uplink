@@ -72,6 +72,10 @@ impl AppIntro {
         if rest.len() > n + 16 {
             return Err(WireError::Trailing);
         }
+        // Strictly ascending: no repeats.
+        if rest[..n].windows(2).any(|w| w[0] >= w[1]) {
+            return Err(WireError::BadVersions);
+        }
         let mut key_id = [0u8; 16];
         key_id.copy_from_slice(&rest[n..]);
         Ok(Self {

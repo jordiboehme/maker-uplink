@@ -1379,3 +1379,99 @@ fn orphaned_hold_stays_while_a_run_is_active() {
     );
     fb.stop();
 }
+
+#[test]
+fn malformed_intro_is_closed() {
+    use std::io::{Read, Write};
+    let fb = FakeBox::start(config()).unwrap();
+    let key: Vec<u8> = KEY_ID.to_vec();
+    let mut bad: Vec<Vec<u8>> = Vec::new();
+    // Bad magic.
+    bad.push([b"MKUQ".as_slice(), &[1, 1], &key].concat());
+    // No versions.
+    bad.push([b"MKUP".as_slice(), &[0], &key].concat());
+    // More than 8 versions.
+    bad.push([b"MKUP".as_slice(), &[9, 1, 2, 3, 4, 5, 6, 7, 8, 9], &key].concat());
+    // Not ascending, and a repeat.
+    bad.push([b"MKUP".as_slice(), &[2, 2, 1], &key].concat());
+    bad.push([b"MKUP".as_slice(), &[2, 1, 1], &key].concat());
+    for intro in bad {
+        let mut raw = std::net::TcpStream::connect(fb.addr()).unwrap();
+        raw.set_read_timeout(Some(T)).unwrap();
+        let _ = raw.write_all(&intro);
+        // The box closes without an answer. A reset is fine too.
+        let mut rest = Vec::new();
+        let _ = raw.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "{intro:?}: the box sent {rest:?}");
+    }
+    // The box goes on.
+    open(&fb).request(Request::State, T).unwrap();
+}
+
+#[test]
+fn chunk_index_past_the_end_is_a_bad_request() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    hold(&conn, "h1", "Desk").unwrap();
+    upload(&conn, "r1", &p).unwrap();
+    let mut past = p.chunks[0].clone();
+    past.index = p.chunks.len() as u32;
+    assert_eq!(
+        code(conn.send_chunk("r1", &past, T).unwrap_err()),
+        ErrorCode::BadRequest
+    );
+    // The run is still loading.
+    assert!(!conn.send_chunk("r1", &p.chunks[0], T).unwrap());
+}
+
+/// Send `chunk` of run `run_id` with the packed bytes cut into `sizes`.
+fn send_frames(
+    conn: &Connection,
+    run_id: &str,
+    chunk: &maker_uplink_client::chunks::Chunk,
+    sizes: &[usize],
+) -> Result<Map<String, Value>, ClientError> {
+    assert_eq!(sizes.iter().sum::<usize>(), chunk.packed.len());
+    let mut frames = Vec::new();
+    let mut at = 0;
+    for &n in sizes {
+        frames.push(&chunk.packed[at..at + n]);
+        at += n;
+    }
+    conn.request_with_frames(
+        obj(json!({"type": "chunk", "run_id": run_id, "index": chunk.index,
+                   "size": chunk.raw.len(), "packed_size": chunk.packed.len(),
+                   "sha256": hex(&chunk.sha256)})),
+        &frames,
+        T,
+    )
+}
+
+#[test]
+fn data_frames_must_be_full_except_the_last() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = noise_run(200_000);
+    let p = prepare(&run, 8 * 1024 * 1024);
+    let packed = p.chunks[0].packed.len();
+    assert!(packed > 3 * 65518 && packed < 4 * 65518);
+    hold(&conn, "h1", "Desk").unwrap();
+    upload(&conn, "r1", &p).unwrap();
+    // Four frames that hold every byte, but the first is one byte short.
+    let last = packed - 3 * 65518 + 1;
+    assert_eq!(
+        code(send_frames(&conn, "r1", &p.chunks[0], &[65517, 65518, 65518, last]).unwrap_err()),
+        ErrorCode::ChunkCheck
+    );
+    // The box read all four frames: the connection still works.
+    let state = fb.state();
+    assert_eq!(state.state, State::Idle);
+    assert_eq!(state.reason.as_deref(), Some("chunk_check"));
+    conn.request(Request::State, T).unwrap();
+    // The same bytes in the right frames are fine.
+    upload(&conn, "r2", &p).unwrap();
+    send_frames(&conn, "r2", &p.chunks[0], &[65518, 65518, 65518, last - 1]).unwrap();
+    assert_eq!(fb.state().state, State::Loaded);
+}
