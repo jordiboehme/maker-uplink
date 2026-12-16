@@ -185,12 +185,12 @@ Also:
 
 A run is sent in chunks, so a run can be bigger than the memory of the box. The box keeps two chunks (two slots).
 
-Commands are split by the framing rule `gpgl`: `ESC` (0x1b) plus one byte is a command. Otherwise a command is the bytes up to and including ETX (0x03).
+Commands are split by the framing rule `gpgl`: `ESC` (0x1b) plus one byte is a command. Otherwise a command is the bytes up to and including ETX (0x03). Bytes at the end of a run without an ETX are one final command.
 
 How to cut a run:
 
 1. Chunks hold whole commands. Add commands to a chunk, greedily, while the chunk stays at most `chunk_max_bytes` raw.
-2. If the raw-deflate size of a chunk is above `slot_bytes`, split the chunk in two at the command boundary nearest its middle. Repeat until every part fits.
+2. If the raw-deflate size of a chunk is above `slot_bytes`, split the chunk in two at the command boundary nearest its middle. Repeat until every part fits. When two command boundaries are equally near the middle, the earlier one is used. A single command that is still above `slot_bytes` when packed cannot be sent. That is an error in the client.
 3. A single command above `chunk_max_bytes` cannot be sent. That is an error in the client.
 4. Compress each chunk on its own as raw deflate (RFC 1951, no zlib header). The box can then unpack a chunk without the one before.
 5. The chunk `sha256` is of the raw (unpacked) bytes. The run `size` and `sha256` (in `upload`) are of the whole raw run.
