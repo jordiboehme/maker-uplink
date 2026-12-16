@@ -2,6 +2,8 @@
 
 #include <ArduinoJson.h>
 
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
 
 namespace maker_uplink::core {
@@ -10,14 +12,50 @@ namespace {
 
 // Reading ------------------------------------------------------------------
 
+// A string value: no NUL inside (as<const char *>() would cut it there) and at
+// most max bytes.
+bool read_text(JsonVariantConst v, std::string &out, size_t max = kMaxTextBytes) {
+  if (!v.is<JsonString>()) return false;
+  const JsonString s = v.as<JsonString>();
+  if (s.size() > max || std::strlen(s.c_str()) != s.size()) return false;
+  out.assign(s.c_str(), s.size());
+  return true;
+}
+
+// A value that is not a string passes; a string must be short and have no NUL.
+bool text_ok(JsonVariantConst v, size_t max = kMaxTextBytes) {
+  if (!v.is<JsonString>()) return true;
+  const JsonString s = v.as<JsonString>();
+  return s.size() <= max && std::strlen(s.c_str()) == s.size();
+}
+
+// The string limits hold for these fields in every request, also where the
+// type does not use the field (protocol.md, "Requests and answers").
+bool texts_ok(JsonObjectConst o) {
+  static const char *const kTextFields[] = {"type",   "run_id", "app_name", "kem",     "job_id",
+                                            "job_name", "holder_id", "holder_name", "name", "kind",
+                                            "sha256", "wait_id", "job",      "step",    "action"};
+  for (const char *field : kTextFields) {
+    if (!text_ok(o[field])) return false;
+  }
+  if (!text_ok(o["ek"], kMaxEkBytes)) return false;
+  JsonVariantConst actions = o["actions"];
+  if (actions.is<JsonArrayConst>()) {
+    if (actions.size() > kMaxActions) return false;
+    for (JsonVariantConst a : actions.as<JsonArrayConst>()) {
+      if (!text_ok(a)) return false;
+    }
+  }
+  return true;
+}
+
 // A string field. A missing field is fine unless required. Any other type is a
 // failure.
-bool read_string(JsonObjectConst obj, const char *key, std::string &out, bool required) {
+bool read_string(JsonObjectConst obj, const char *key, std::string &out, bool required,
+                 size_t max = kMaxTextBytes) {
   JsonVariantConst v = obj[key];
   if (v.isNull()) return !required;
-  if (!v.is<const char *>()) return false;
-  out = v.as<const char *>();
-  return true;
+  return read_text(v, out, max);
 }
 
 template <typename T>
@@ -66,7 +104,7 @@ bool read_fields(JsonObjectConst o, ParsedRequest &p) {
     case RequestType::Pair:
       // kem and ek may be missing: the core answers `kem` for that.
       return read_string(o, "app_name", p.app_name, true) && read_string(o, "kem", p.kem, false) &&
-             read_string(o, "ek", p.ek, false);
+             read_string(o, "ek", p.ek, false, kMaxEkBytes);
     case RequestType::Hold:
       return read_string(o, "job_id", p.job_id, true) && read_string(o, "job_name", p.job_name, true) &&
              read_string(o, "holder_id", p.holder_id, true) &&
@@ -77,14 +115,11 @@ bool read_fields(JsonObjectConst o, ParsedRequest &p) {
       return read_string(o, "run_id", p.run_id, true) && read_string(o, "name", p.name, true) &&
              read_string(o, "kind", p.kind, true) && read_uint(o, "size", p.size) &&
              read_string(o, "sha256", p.sha256, true) && read_uint(o, "chunks", p.chunks);
-    case RequestType::Chunk: {
-      // Read packed_size first: it tells how many data frames follow.
-      uint64_t packed = 0;
-      const bool packed_ok = read_uint(o, "packed_size", packed);
-      if (packed_ok) p.packed_size = packed;
-      return packed_ok && read_string(o, "run_id", p.run_id, true) && read_uint(o, "index", p.index) &&
-             read_uint(o, "size", p.size) && read_string(o, "sha256", p.sha256, true);
-    }
+    case RequestType::Chunk:
+      // packed_size was read before, see parse_request().
+      return p.packed_size.has_value() && read_string(o, "run_id", p.run_id, true) &&
+             read_uint(o, "index", p.index) && read_uint(o, "size", p.size) &&
+             read_string(o, "sha256", p.sha256, true);
     case RequestType::Start:
     case RequestType::Pause:
     case RequestType::Resume:
@@ -95,15 +130,17 @@ bool read_fields(JsonObjectConst o, ParsedRequest &p) {
     case RequestType::Waiting: {
       JsonVariantConst id = o["wait_id"];
       if (!id.isNull()) {
-        if (!id.is<const char *>()) return false;
-        p.wait_id = std::string(id.as<const char *>());
+        std::string wait_id;
+        if (!read_text(id, wait_id)) return false;
+        p.wait_id = std::move(wait_id);
       }
       if (!read_string(o, "job", p.job, true) || !read_string(o, "step", p.step, true)) return false;
       JsonVariantConst actions = o["actions"];
-      if (!actions.is<JsonArrayConst>()) return false;
+      if (!actions.is<JsonArrayConst>() || actions.size() > kMaxActions) return false;
       for (JsonVariantConst a : actions.as<JsonArrayConst>()) {
-        if (!a.is<const char *>()) return false;
-        p.actions.emplace_back(a.as<const char *>());
+        std::string action;
+        if (!read_text(a, action)) return false;
+        p.actions.push_back(std::move(action));
       }
       return true;
     }
@@ -111,6 +148,63 @@ bool read_fields(JsonObjectConst o, ParsedRequest &p) {
       return read_string(o, "action", p.action, true);
   }
   return false;
+}
+
+// Hands out at most cap bytes in all, so one message cannot take more memory
+// than that, whatever it holds.
+class CappedAllocator : public ArduinoJson::Allocator {
+ public:
+  explicit CappedAllocator(size_t cap) : cap_(cap) {}
+
+  void *allocate(size_t size) override {
+    if (size > cap_ - used_) return nullptr;
+    auto *block = static_cast<unsigned char *>(std::malloc(kHeader + size));
+    if (block == nullptr) return nullptr;
+    std::memcpy(block, &size, sizeof(size));
+    used_ += size;
+    return block + kHeader;
+  }
+
+  void deallocate(void *ptr) override {
+    if (ptr == nullptr) return;
+    unsigned char *block = static_cast<unsigned char *>(ptr) - kHeader;
+    size_t size = 0;
+    std::memcpy(&size, block, sizeof(size));
+    used_ -= size;
+    std::free(block);
+  }
+
+  void *reallocate(void *ptr, size_t size) override {
+    if (ptr == nullptr) return allocate(size);
+    unsigned char *block = static_cast<unsigned char *>(ptr) - kHeader;
+    size_t old = 0;
+    std::memcpy(&old, block, sizeof(old));
+    if (size > old && size - old > cap_ - used_) return nullptr;
+    auto *grown = static_cast<unsigned char *>(std::realloc(block, kHeader + size));
+    if (grown == nullptr) return nullptr;
+    std::memcpy(grown, &size, sizeof(size));
+    used_ = used_ - old + size;
+    return grown + kHeader;
+  }
+
+ private:
+  static constexpr size_t kHeader = alignof(std::max_align_t);
+  size_t cap_;
+  size_t used_ = 0;
+};
+
+// The fields of the protocol. Everything else is skipped while reading.
+JsonDocument &request_filter() {
+  static JsonDocument filter = [] {
+    JsonDocument f;
+    for (const char *key : {"type", "req", "run_id", "app_name", "kem", "ek", "job_id", "job_name", "holder_id",
+                            "holder_name", "take_over", "name", "kind", "size", "sha256", "chunks", "index",
+                            "packed_size", "wait_id", "job", "step", "actions", "action"}) {
+      f[key] = true;
+    }
+    return f;
+  }();
+  return filter;
 }
 
 // Writing ------------------------------------------------------------------
@@ -170,20 +264,33 @@ void fill_state(JsonObject o, const StateView &s) {
 
 ParsedRequest parse_request(std::span<const uint8_t> json) {
   ParsedRequest p;
+  p.status = ParseStatus::Unreadable;
   if (json.empty() || json.size() > kMaxJsonBytes) return p;
 
-  JsonDocument doc;
-  if (deserializeJson(doc, reinterpret_cast<const char *>(json.data()), json.size())) return p;
+  CappedAllocator allocator(kJsonMemoryBytes);
+  JsonDocument doc(&allocator);
+  if (deserializeJson(doc, reinterpret_cast<const char *>(json.data()), json.size(),
+                      DeserializationOption::Filter(request_filter()),
+                      DeserializationOption::NestingLimit(kJsonNestingLimit))) {
+    return p;
+  }
+  p.status = ParseStatus::BadRequest;
   if (!doc.is<JsonObject>()) return p;
   JsonObjectConst o = doc.as<JsonObjectConst>();
 
   uint32_t req = 0;
-  if (!read_uint(o, "req", req)) return p;
-  p.req = req;
+  if (read_uint(o, "req", req)) p.req = req;
 
   std::string type;
   if (!read_string(o, "type", type, true)) return p;
   p.type = type_from_name(type.c_str());
+  // packed_size before anything else can fail: it tells how many data frames
+  // follow, and the box reads them whatever the answer is.
+  if (p.type == RequestType::Chunk) {
+    uint64_t packed = 0;
+    if (read_uint(o, "packed_size", packed)) p.packed_size = packed;
+  }
+  if (!p.req || !texts_ok(o)) return p;
   if (p.type == RequestType::Unknown) {
     p.status = ParseStatus::UnknownType;
     return p;

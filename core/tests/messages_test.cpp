@@ -322,7 +322,7 @@ TEST_CASE("json_over_65519_bytes_is_refused") {
   const std::string big = make(65520);
   REQUIRE(big.size() == 65520);
   const ParsedRequest p = parse_text(big);
-  CHECK(p.status == ParseStatus::BadRequest);
+  CHECK(p.status == ParseStatus::Unreadable);
   CHECK(!p.req.has_value());
 }
 
@@ -341,15 +341,80 @@ TEST_CASE("unknown_type_keeps_the_req") {
 }
 
 TEST_CASE("hostile_json_is_bad_request") {
-  for (const char *text : {"", "{", "[]", "null", "42", R"({"type":5,"req":1})", R"({"req":1})", "\xff\xfe",
-                           R"({"type":null,"req":1})"}) {
+  for (const char *text : {"[]", "null", "42", R"({"type":5,"req":1})", R"({"req":1})", R"({"type":null,"req":1})"}) {
     CAPTURE(text);
     const ParsedRequest p = parse_text(text);
     CHECK(p.status == ParseStatus::BadRequest);
   }
-  // Deep nesting is refused, not a crash.
+}
+
+TEST_CASE("not_json_is_unreadable") {
+  for (std::string text : {"", "{", "not json", R"({"type":"state","req":1,"run_id":[1,})"}) {
+    CAPTURE(text);
+    CHECK(parse_text(text).status == ParseStatus::Unreadable);
+  }
+  // The filter skips what it does not keep without reading it closely, so
+  // some broken input reads as "no object": a bad request, never Ok.
+  CHECK(parse_text("\xff\xfe").status == ParseStatus::BadRequest);
+  // Deep nesting is refused, not a crash. 10 levels are fine, 11 are not.
+  CHECK(parse_text(R"({"type":"state","req":1,"run_id":[[[[[[[[[1]]]]]]]]]})").status == ParseStatus::Ok);
+  CHECK(parse_text(R"({"type":"state","req":1,"run_id":[[[[[[[[[[1]]]]]]]]]]})").status == ParseStatus::Unreadable);
   std::string deep(5000, '[');
-  CHECK(parse_text(deep).status == ParseStatus::BadRequest);
+  CHECK(parse_text(deep).status == ParseStatus::Unreadable);
+}
+
+TEST_CASE("unknown_fields_take_no_memory_but_known_ones_are_capped") {
+  std::string junk = R"({"type":"state","req":1,"junk":[)";
+  while (junk.size() < 60000) junk += R"("abc",)";
+  junk += "1]}";
+  CHECK(parse_text(junk).status == ParseStatus::Ok);
+  std::string big = R"({"type":"waiting","req":1,"job":"j","step":"s","actions":[)";
+  while (big.size() < 60000) big += "0,";
+  big += "0]}";
+  CHECK(parse_text(big).status == ParseStatus::Unreadable);
+}
+
+TEST_CASE("embedded_nul_and_long_text_are_bad_request") {
+  CHECK(parse_text(R"({"type":"start","req":1,"run_id":"r\u0000x"})").status == ParseStatus::BadRequest);
+  CHECK(parse_text(R"({"type\u0000x":"state","req":1})").status == ParseStatus::BadRequest);
+  CHECK(parse_text(R"({"type":"state\u0000","req":1})").status == ParseStatus::BadRequest);
+  CHECK(parse_text(R"({"type":"waiting","req":1,"wait_id":"w\u0000","job":"j","step":"s","actions":[]})").status ==
+        ParseStatus::BadRequest);
+  CHECK(parse_text(R"({"type":"waiting","req":1,"wait_id":"w","job":"j","step":"s","actions":["a\u0000"]})")
+            .status == ParseStatus::BadRequest);
+
+  const std::string max(256, 'x');
+  const std::string over(257, 'x');
+  CHECK(parse_text(R"({"type":"start","req":1,"run_id":")" + max + R"("})").status == ParseStatus::Ok);
+  CHECK(parse_text(R"({"type":"start","req":1,"run_id":")" + over + R"("})").status == ParseStatus::BadRequest);
+  std::string actions = "[";
+  for (int i = 0; i < 16; i++) actions += std::string(i ? "," : "") + R"("a")";
+  CHECK(parse_text(R"({"type":"waiting","req":1,"wait_id":"w","job":"j","step":"s","actions":)" + actions + "]}")
+            .status == ParseStatus::Ok);
+  CHECK(parse_text(R"({"type":"waiting","req":1,"wait_id":"w","job":"j","step":"s","actions":)" + actions +
+                   R"(,"b"]})")
+            .status == ParseStatus::BadRequest);
+  // The limits hold in every request, also for fields the type does not use.
+  CHECK(parse_text(R"({"type":"state","req":1,"run_id":")" + over + R"("})").status == ParseStatus::BadRequest);
+  CHECK(parse_text(R"({"type":"frobnicate","req":1,"job_id":")" + over + R"("})").status ==
+        ParseStatus::BadRequest);
+  CHECK(parse_text(R"({"type":"state","req":1,"step":"a\u0000"})").status == ParseStatus::BadRequest);
+  CHECK(parse_text(R"({"type":"state","req":1,"actions":)" + actions + R"(,"b"]})").status ==
+        ParseStatus::BadRequest);
+  // A value that is not a string is not checked there.
+  CHECK(parse_text(R"({"type":"state","req":1,"run_id":5,"actions":[1,2]})").status == ParseStatus::Ok);
+  // ek may be longer: base64 of an ML-KEM-1024 key is 2092 characters.
+  const std::string ek(2092, 'A');
+  CHECK(parse_text(R"({"type":"pair","req":1,"app_name":"a","kem":"ML-KEM-1024","ek":")" + ek + R"("})").status ==
+        ParseStatus::Ok);
+}
+
+TEST_CASE("chunk_packed_size_is_read_without_req") {
+  const ParsedRequest p = parse_text(R"({"type":"chunk","packed_size":70000})");
+  CHECK(p.status == ParseStatus::BadRequest);
+  CHECK(!p.req.has_value());
+  CHECK(p.type == RequestType::Chunk);
+  CHECK(p.packed_size == 70000u);
 }
 
 TEST_CASE("non-ASCII text survives") {

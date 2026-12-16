@@ -57,6 +57,7 @@ struct HolderView {
   std::string job_id;
   std::string job_name;
   std::string holder_name;
+  bool operator==(const HolderView &) const = default;
 };
 
 struct WaitView {
@@ -64,6 +65,7 @@ struct WaitView {
   std::string job;
   std::string step;
   std::vector<std::string> actions;
+  bool operator==(const WaitView &) const = default;
 };
 
 // The state object of the protocol.
@@ -78,6 +80,7 @@ struct StateView {
   std::optional<std::string> reason;
   std::optional<HolderView> holder;
   std::optional<WaitView> waiting;
+  bool operator==(const StateView &) const = default;
 };
 
 }  // namespace maker_uplink::core

@@ -193,6 +193,48 @@ fn error(req: u64, code: &str, message: &str) -> Value {
     json!({"type": "error", "req": req, "code": code, "message": message})
 }
 
+/// Strings in requests are at most this many bytes, except `ek`.
+const MAX_TEXT: usize = 256;
+/// `ek` is at most this many bytes.
+const MAX_EK: usize = 4096;
+/// `actions` has at most this many entries.
+const MAX_ACTIONS: usize = 16;
+/// The string fields of the requests, without `ek` and `actions`.
+const TEXT_FIELDS: [&str; 15] = [
+    "type",
+    "run_id",
+    "app_name",
+    "kem",
+    "job_id",
+    "job_name",
+    "holder_id",
+    "holder_name",
+    "name",
+    "kind",
+    "sha256",
+    "wait_id",
+    "job",
+    "step",
+    "action",
+];
+
+/// A string of the request is too long or has a NUL in it, or `actions` has
+/// too many entries.
+fn text_too_long(msg: &Value) -> bool {
+    let bad = |v: &Value, max: usize| {
+        v.as_str()
+            .is_some_and(|s| s.len() > max || s.contains('\0'))
+    };
+    TEXT_FIELDS
+        .iter()
+        .any(|f| msg.get(*f).is_some_and(|v| bad(v, MAX_TEXT)))
+        || msg.get("ek").is_some_and(|v| bad(v, MAX_EK))
+        || msg
+            .get("actions")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() > MAX_ACTIONS || a.iter().any(|v| bad(v, MAX_TEXT)))
+}
+
 fn str_field<'a>(msg: &'a Value, name: &str) -> Option<&'a str> {
     msg.get(name).and_then(Value::as_str)
 }
@@ -501,12 +543,26 @@ impl Machine {
         now: Instant,
     ) -> Vec<Out> {
         let mut out = Vec::new();
-        let req = msg.get("req").and_then(Value::as_u64).unwrap_or(0);
         let Some(info) = self.conns.get(&conn) else {
+            return out;
+        };
+        // req is a u32. Without one the answer has req 0.
+        let Some(req) = msg
+            .get("req")
+            .and_then(Value::as_u64)
+            .filter(|r| u32::try_from(*r).is_ok())
+        else {
+            out.push(Out::To(
+                conn,
+                error(0, "bad_request", "The message has no req."),
+            ));
             return out;
         };
         let pairing = info.pairing;
         let answer = match str_field(msg, "type") {
+            _ if text_too_long(msg) => {
+                error(req, "bad_request", "A text in the message is too long.")
+            }
             None => error(req, "bad_request", "The message has no type."),
             Some("state") => {
                 let mut m = ok(req);
@@ -1424,5 +1480,98 @@ mod tests {
         let sent = m.state_msg().bytes_sent;
         assert!(sent > 90 && sent <= 100, "{sent} bytes in one second");
         assert_eq!(m.received(), &run[..sent as usize]);
+    }
+
+    fn connected_machine(t0: Instant) -> Machine {
+        let cfg = FakeBoxConfig {
+            keys: vec![PairedKey {
+                box_id: BOX_ID.into(),
+                key_id: [1; 16],
+                key: [9; 32],
+            }],
+            ..FakeBoxConfig::default()
+        };
+        let mut m = Machine::new(&cfg, t0);
+        let intro = AppIntro {
+            versions: vec![1],
+            key_id: [1; 16],
+        };
+        assert!(m.admit(1, &intro, t0).is_ok());
+        m.connected(1, [0; 32]);
+        m
+    }
+
+    fn answer(outs: &[Out]) -> &Value {
+        match outs.first() {
+            Some(Out::To(1, v)) => v,
+            _ => panic!("no answer"),
+        }
+    }
+
+    #[test]
+    fn missing_or_bad_req_gets_bad_request_with_req_0() {
+        let t0 = Instant::now();
+        let mut m = connected_machine(t0);
+        for msg in [
+            json!({"type": "state"}),
+            json!({"type": "state", "req": "1"}),
+            json!({"type": "state", "req": 4_294_967_296u64}),
+            json!([1]),
+        ] {
+            let outs = m.handle(1, &msg, None, t0);
+            let a = answer(&outs);
+            assert_eq!(a["code"], "bad_request", "{msg}");
+            assert_eq!(a["req"], 0, "{msg}");
+        }
+        let outs = m.handle(
+            1,
+            &json!({"type": "state", "req": 4_294_967_295u64}),
+            None,
+            t0,
+        );
+        assert_eq!(answer(&outs)["type"], "ok");
+    }
+
+    #[test]
+    fn long_or_nul_text_gets_bad_request() {
+        let t0 = Instant::now();
+        let mut m = connected_machine(t0);
+        let max = "x".repeat(256);
+        let over = "x".repeat(257);
+        let hold = |id: &str| {
+            json!({"type": "hold", "req": 1, "job_id": "j", "job_name": "J",
+                   "holder_id": id, "holder_name": "H"})
+        };
+        assert_eq!(
+            answer(&m.handle(1, &hold(&over), None, t0))["code"],
+            "bad_request"
+        );
+        assert_eq!(
+            answer(&m.handle(1, &hold("h\0"), None, t0))["code"],
+            "bad_request"
+        );
+        assert_eq!(answer(&m.handle(1, &hold(&max), None, t0))["type"], "ok");
+        let actions: Vec<&str> = vec!["a"; 17];
+        let wait = json!({"type": "waiting", "req": 2, "wait_id": "w", "job": "j", "step": "s",
+                          "actions": actions});
+        assert_eq!(answer(&m.handle(1, &wait, None, t0))["code"], "bad_request");
+        let wait = json!({"type": "waiting", "req": 3, "wait_id": "w", "job": "j", "step": "s",
+                          "actions": &actions[..16]});
+        assert_eq!(answer(&m.handle(1, &wait, None, t0))["type"], "ok");
+        // The limits hold in every request, also for fields the type does not
+        // use. A value that is not a string is not checked.
+        for msg in [
+            json!({"type": "state", "req": 4, "run_id": over}),
+            json!({"type": "frobnicate", "req": 5, "job_id": over}),
+            json!({"type": "state", "req": 6, "step": "a\0"}),
+        ] {
+            assert_eq!(
+                answer(&m.handle(1, &msg, None, t0))["code"],
+                "bad_request",
+                "{msg}"
+            );
+        }
+        let msg = json!({"type": "state", "req": 7, "run_id": 5, "actions": [1, 2]});
+        assert_eq!(answer(&m.handle(1, &msg, None, t0))["type"], "ok");
     }
 }

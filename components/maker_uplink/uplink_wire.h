@@ -39,7 +39,8 @@ struct FrameResult {
 // Cuts the stream of one connection into whole frames (u16 length, then the
 // bytes). The buffer is fixed: a frame is at most 65535 bytes. A frame of
 // length 0 is an empty frame. push() stops after one complete frame, so the
-// caller calls it again with the rest.
+// caller calls it again with the rest. The 64 KiB buffer is inline: keep a
+// FrameReader on the heap, never on a task stack.
 class FrameReader {
  public:
   FrameResult push(std::span<const uint8_t> in);

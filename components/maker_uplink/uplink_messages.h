@@ -1,4 +1,18 @@
 // JSON messages of the protocol, in and out (ArduinoJson).
+//
+// Memory per request: parse_request() reads one message at a time into a
+// JsonDocument on the heap and frees it before it returns.
+// - A filter keeps only the fields of the protocol. Unknown fields are skipped
+//   and take no memory, however big they are.
+// - The document may take at most kJsonMemoryBytes (16 KiB). A message that
+//   needs more is Unreadable. ArduinoJson needs 8 bytes per value on the ESP32
+//   (16 on a 64-bit host) plus the text of the strings, so every valid request
+//   (the largest is `pair` with its ek of about 2.1 KB) fits many times over.
+// - Nesting is limited to kJsonNestingLimit (10) levels, on the host and the
+//   device alike (ArduinoJson's own default differs between builds).
+// - ARDUINOJSON_USE_LONG_LONG is 1 on both, so a u64 above 2^32 is a number on
+//   both and a chunk's data frames are counted the same way.
+// The filter document is built once, on the first call, and kept (under 2 KiB).
 #pragma once
 
 #include <cstdint>
@@ -14,6 +28,13 @@ namespace maker_uplink::core {
 
 // A JSON message is at most 65519 bytes (the plaintext of a frame).
 constexpr size_t kMaxJsonBytes = 65519;
+constexpr uint8_t kJsonNestingLimit = 10;
+constexpr size_t kJsonMemoryBytes = 16384;
+// Strings in requests are short, so a `state` with all of them still fits in
+// one frame. `ek` is longer: base64 of a 1568-byte key.
+constexpr size_t kMaxTextBytes = 256;
+constexpr size_t kMaxEkBytes = 4096;
+constexpr size_t kMaxActions = 16;
 
 enum class RequestType {
   Unknown,
@@ -36,8 +57,13 @@ enum class RequestType {
 
 enum class ParseStatus {
   Ok,
-  BadRequest,   // not JSON, too big, no type, a missing field or a field of the wrong type
+  // Not an object, no u32 req, no type, a missing field, a field of the wrong
+  // type, a string that is too long or has a NUL in it.
+  BadRequest,
   UnknownType,  // a type this box does not know (the req is set)
+  // Not JSON, too big, nested too deep or more than kJsonMemoryBytes to read.
+  // The box cannot know what the app meant, so the connection ends.
+  Unreadable,
 };
 
 // One request. Which fields are set depends on the type. Unknown fields are
@@ -62,8 +88,8 @@ struct ParsedRequest {
   std::string sha256;      // upload, chunk
   uint32_t chunks = 0;     // upload
   uint32_t index = 0;      // chunk
-  // chunk: set when it is a number, also when another field is missing, so the
-  // caller knows how many data frames follow.
+  // chunk: set when it is a number, also when another field (req included) is
+  // missing or bad, so the caller knows how many data frames follow.
   std::optional<uint64_t> packed_size;
   std::optional<std::string> wait_id;  // waiting (null or missing: none)
   std::string job;                     // waiting

@@ -41,7 +41,7 @@ Box answers:
 |---|---|---|
 | magic | 4 | ASCII `MKUP` |
 | status | 1 | See below |
-| version | 1 | The chosen version, 0 when none |
+| version | 1 | The chosen version. 0 when the status is not 0 |
 | n | 1 | Number of versions the box speaks |
 | versions | n | Version bytes, ascending |
 
@@ -58,6 +58,8 @@ Status:
 | 4 | busy: more than 4 connections, or another pairing is running |
 
 On any status but 0 the box closes the connection. With status 1 the app can read the box's versions and tell the person which side to update.
+
+When more than one status fits, the box checks in this order and answers the first that fits: no common version (1), more than 4 connections (4), pairing window closed (3), another pairing connection is open (4), unknown key (2). A refused connection does not count toward the 4.
 
 The box closes the connection without an answer when the app intro is not valid: the magic is not `MKUP`, n is 0 or above 8, or the versions are not strictly ascending (each one higher than the one before, so no version twice).
 
@@ -95,6 +97,7 @@ Data frames come only right after a `chunk` request. The rules:
 - The box counts frames, not bytes. It always reads all of them before it answers, whatever the answer is (`chunk_check`, `state`, `bad_request` or any other). So the stream stays in step.
 - A frame with the wrong size makes the chunk fail its check (`chunk_check`).
 - A JSON frame where a data frame must come, or a data frame that does not follow a `chunk`, ends the connection.
+- A plaintext without a kind byte, or with a kind byte other than `0x01` and `0x02`, ends the connection.
 
 Vectors: `docs/vectors/frames.json`. A frame there lists the payload and the plaintext (kind byte plus payload). The encryption is not in the vectors, because it depends on the keys of a live handshake.
 
@@ -111,9 +114,15 @@ Error codes: `bad_request`, `unknown_type`, `state`, `busy`, `not_holder`, `chun
 
 Unknown fields are ignored on both sides. The `message` text is for people. Code must use `code`.
 
+A message whose `req` is missing or is not a u32 gets `bad_request` with `req` 0. A message that is not a JSON object gets the same.
+
+Strings in requests are short. Each string is at most 256 bytes (UTF-8) and has no NUL character. `ek` may have up to 4096 bytes. `actions` has at most 16 entries. These limits hold for the fields `type`, `run_id`, `app_name`, `kem`, `ek`, `job_id`, `job_name`, `holder_id`, `holder_name`, `name`, `kind`, `sha256`, `wait_id`, `job`, `step`, `action` and `actions` in every request, also where the request does not use the field. A request that breaks them gets `bad_request`. So a `state` with all its strings always fits in one frame.
+
+The box ends the connection when it cannot read a JSON frame: it is not JSON, it is nested deeper than 10 levels, or reading it needs more than 16 KiB. Unknown fields are skipped while reading, so they never count toward that. The box does not look closely at what it skips, so some broken JSON gets `bad_request` instead. The 10 levels and the 16 KiB are rules of the box. The fake box in the client crate does not have them.
+
 ## Keepalive
 
-The app sends a request at least every 10 s. When it has nothing else to send, it sends `state`. The box closes a connection after 30 s without a frame from the app. The app treats a connection as dead after 30 s without a frame from the box. While the app writes a chunk, the box sends nothing until it has read all of it, and the app cannot send `state` in the middle of the data frames. So the app counts the 30 s from the later of the last frame from the box and the moment its last data frame went out. Other writes (a keepalive `state`, for example) do not count, because a short write goes into the socket buffer even when the box is gone. Both sides keep their TCP buffers small, at most 64 KiB: the app its send buffer, the box its receive window. Otherwise many data frames can still wait in a buffer when the app's last write ends, and on a slow link the box needs more than 30 s to read them. `state` works on every connection, also on a pairing connection.
+The app sends a request at least every 10 s. When it has nothing else to send, it sends `state`. The box closes a connection after 30 s without a frame from the app. The 30 s start when the connection opens. The app intro and every whole frame start them again; a part of a frame does not. The app treats a connection as dead after 30 s without a frame from the box. While the app writes a chunk, the box sends nothing until it has read all of it, and the app cannot send `state` in the middle of the data frames. So the app counts the 30 s from the later of the last frame from the box and the moment its last data frame went out. Other writes (a keepalive `state`, for example) do not count, because a short write goes into the socket buffer even when the box is gone. Both sides keep their TCP buffers small, at most 64 KiB: the app its send buffer, the box its receive window. Otherwise many data frames can still wait in a buffer when the app's last write ends, and on a slow link the box needs more than 30 s to read them. `state` works on every connection, also on a pairing connection.
 
 ## Messages
 
@@ -163,11 +172,11 @@ The key itself never travels.
 
 - **`state`**: answer ok with `state`.
 - **`pair`** `{"app_name","kem":"ML-KEM-1024","ek":<base64 of the app's fresh ML-KEM encapsulation key>}`. Only on a pairing connection. Answer ok, then the pairing pushes. A missing or unknown `kem`, or an `ek` that fails the FIPS 203 encapsulation key check, gets `kem`. There is no pairing without ML-KEM. A second `pair` while one waits for the press gets `state`. `pair` on a keyed connection gets `bad_request`. The pairing window is 2 minutes from the long press. The window closes after a pairing worked. The box keeps up to 8 keys. A 9th pairing gets `pair_failed` with `full` at once.
-- On a pairing connection every request except `state` and `pair` gets `bad_request`.
+- On a pairing connection every request except `state` and `pair` gets `bad_request`. A type that the box does not know gets `unknown_type` on every connection.
 - **`unpair`**: answer ok. The box deletes the key of this connection and closes it.
 - **`hold`** `{"job_id","job_name","holder_id","holder_name","take_over":bool}`: answer ok, or `busy`. `holder_id` is random per running app (per process). The same `holder_id` may hold again after a reconnect. `take_over` is optional and false when it is missing. With `true` the app takes the box from another holder; see Holding for when the box allows that.
 - A `busy` answer (to `hold`, `upload` and so on) has two more fields: `holder` `{"job_id","job_name","holder_name"}`, and `away_s`: the seconds since the holder last had a connection that held the box, or null while it has one. An app shows them to the person, and warns that material may still be on the mat.
-- **`release`** `{"job_id","holder_id"}`: answer ok, or `not_holder`.
+- **`release`** `{"job_id","holder_id"}`: answer ok, or `not_holder`. A release also clears the wait (`waiting`). When nobody holds the box, `release` answers ok.
 - **`upload`** `{"run_id","name","kind":"stream","size","sha256","chunks"}`: answer ok. Needs the hold and the state `idle` or `done`. When another app holds the box, the answer is `busy` with `holder`. When nobody holds it, the answer is `not_holder`. A `kind` other than `stream` gets `kind`. `size` and `sha256` are of the whole raw run. A run id that was started before gets `state`; each run needs a new id. In `done` an upload starts loading again.
 - **`chunk`** `{"run_id","index","size","packed_size","sha256"}`, followed by `ceil(packed_size / 65518)` data frames (kind `0x02`) that together hold the packed bytes (see Frames). The box reads all the frames first. A `chunk` without a number in `packed_size` gets `bad_request` and the box reads no frames; a data frame after it ends the connection. Then it answers in this order:
   1. A missing field gets `bad_request`. A `run_id` that is not the box's run gets `unknown_run`.

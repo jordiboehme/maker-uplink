@@ -26,6 +26,8 @@ ctest --test-dir build/core --output-on-failure
 
 `UPLINK_SANITIZE=ON` adds AddressSanitizer and UndefinedBehaviorSanitizer. Use `-DCMAKE_BUILD_TYPE=Release` without it for the plain build.
 
+The suites `session`, `hold` and `hostile` are ctest entries of their own, so `ctest -R hold` runs only that suite. `uplink_core_tests` runs the rest. `core/tests/harness.h` has a box on a test clock and in-memory apps that do the intro, the handshake and requests like a real app.
+
 ## Licence
 
 The core is GPL-3.0, like the rest of the firmware. The dependencies are permissive: ArduinoJson (MIT), ESPHome's libsodium port (ISC and MIT), ESPHome's noise-c (MIT), mlkem-native (Apache-2.0 OR ISC OR MIT) and doctest (MIT, tests only).

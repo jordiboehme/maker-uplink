@@ -20,7 +20,10 @@ target_link_libraries(uplink_core PUBLIC uplink_arduinojson noise_c sodium uplin
 target_compile_options(uplink_core PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Werror)
 
 if(UPLINK_SANITIZE)
-  set(UPLINK_SAN_FLAGS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+  # No vptr check: the core is built without RTTI, so the check would need
+  # typeinfo that does not exist (GCC fails to link the tests).
+  set(UPLINK_SAN_FLAGS -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=all
+    -fno-omit-frame-pointer)
   target_compile_options(uplink_core PUBLIC ${UPLINK_SAN_FLAGS})
   target_link_options(uplink_core PUBLIC ${UPLINK_SAN_FLAGS})
 endif()
@@ -37,10 +40,20 @@ add_executable(uplink_core_tests
   tests/noise_test.cpp
   tests/kem_test.cpp
   tests/chunk_test.cpp
-  tests/test_driver_test.cpp)
+  tests/test_driver_test.cpp
+  tests/harness.cpp
+  tests/session_test.cpp
+  tests/hold_test.cpp
+  tests/hostile_test.cpp)
 target_link_libraries(uplink_core_tests PRIVATE uplink_core uplink_doctest uplink_miniz_deflate)
 target_compile_options(uplink_core_tests PRIVATE -Wall -Wextra -Werror)
 target_compile_definitions(uplink_core_tests PRIVATE
   UPLINK_REPO_ROOT="${UPLINK_REPO_ROOT}"
   UPLINK_COMPONENT_DIR="${UPLINK_COMPONENT_DIR}")
-add_test(NAME uplink_core_tests COMMAND uplink_core_tests)
+# The suites below have their own entries, so `ctest -R` can pick them.
+set(UPLINK_SUITES session hold hostile)
+list(JOIN UPLINK_SUITES "," UPLINK_SUITES_CSV)
+add_test(NAME uplink_core_tests COMMAND uplink_core_tests --test-suite-exclude=${UPLINK_SUITES_CSV})
+foreach(suite ${UPLINK_SUITES})
+  add_test(NAME ${suite} COMMAND uplink_core_tests --test-suite=${suite})
+endforeach()
