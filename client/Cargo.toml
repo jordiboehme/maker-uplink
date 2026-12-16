@@ -8,8 +8,10 @@ publish = false
 
 [features]
 fake-box = []
+cli = ["fake-box"]
 
 [dependencies]
+mdns-sd = { version = "=0.23.0", default-features = false }
 base64 = "=0.23.1"
 crossbeam-channel = "=0.5.17"
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
@@ -34,6 +36,15 @@ required-features = ["fake-box"]
 [[test]]
 name = "run"
 required-features = ["fake-box"]
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
+[[bin]]
+name = "uplink"
+path = "src/bin/uplink.rs"
+required-features = ["cli"]
 
 # Deflate and SHA-256 live in dependencies; unoptimized they make the
 # 50 MiB run test slow in debug builds.

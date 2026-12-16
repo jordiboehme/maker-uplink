@@ -2,11 +2,12 @@
 //!
 //! The protocol is described in `docs/protocol.md`. This crate holds the wire
 //! format ([`wire`]), the message types ([`messages`]), the chunker ([`chunks`]),
-//! the encrypted connection ([`conn`]), pairing ([`pairing`], [`kem`]) and
-//! sending a run ([`run`]).
+//! the encrypted connection ([`conn`]), pairing ([`pairing`], [`kem`]), sending a run ([`run`]) and
+//! finding boxes on the network ([`discover`]).
 
 pub mod chunks;
 pub mod conn;
+pub mod discover;
 pub mod error;
 #[cfg(feature = "fake-box")]
 pub mod fake_box;
