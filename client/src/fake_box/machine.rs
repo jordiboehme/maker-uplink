@@ -1293,8 +1293,9 @@ impl Machine {
     /// A chunk failed its check. Before the start the run is dropped. After
     /// the start the chunk that is being sent finishes and the run fails at the
     /// chunk boundary before the bad chunk: nothing after it is sent, not even
-    /// `H`. With no chunk in a slot (stalled) that is at once. A paused run
-    /// stays paused; after `resume` it finishes its chunk and fails.
+    /// `H`. With no chunk in a slot (stalled, or paused while stalled) that is
+    /// at once. Otherwise a paused run stays paused; after `resume` it
+    /// finishes its chunk and fails.
     fn chunk_check_failed(&mut self, out: &mut Vec<Out>) {
         let started = matches!(self.state, State::Running | State::Stalled | State::Paused);
         match self.run.as_mut() {

@@ -1602,6 +1602,8 @@ fn failed_check_while_paused_fails_after_resume() {
             Err(e) => panic!("no want: {e}"),
         }
     }
+    // Hold the plotter in chunk 1, so the pause lands before it ends.
+    fb.set_speed(0);
     let pause = Request::Pause {
         run_id: "r1".into(),
     };

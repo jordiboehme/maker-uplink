@@ -235,45 +235,63 @@ impl RunSender {
         conn: &Connection,
         on: &mut dyn FnMut(Progress),
     ) -> Result<StateMsg, ClientError> {
-        let state = self.sync(conn)?;
-        on(Progress::State(state.clone()));
-        if self.is_end(&state) {
-            return Ok(state);
+        let mut last: Option<StateMsg> = None;
+        // Pushes that came before this call are older than the state that
+        // `sync` reads, so they go first.
+        while let Ok(msg) = conn.pushes().try_recv() {
+            if let Some(end) = self.on_push(conn, msg, on, &mut last)? {
+                return Ok(end);
+            }
         }
-        // A push that came before the answer to the state request may say the
-        // same again. A state is reported once.
-        let mut last = state;
+        let state = self.sync(conn)?;
+        if let Some(end) = self.on_push(conn, BoxMsg::State(state), on, &mut last)? {
+            return Ok(end);
+        }
         loop {
             let msg = conn
                 .pushes()
                 .recv()
                 .map_err(|_| ClientError::Disconnected)?;
-            match msg {
-                BoxMsg::Want { run_id, index } if run_id == self.run_id => {
-                    // An old want: the box has this chunk already.
-                    if index < self.next {
-                        continue;
-                    }
+            if let Some(end) = self.on_push(conn, msg, on, &mut last)? {
+                return Ok(end);
+            }
+        }
+    }
+
+    /// Handle one push for [`RunSender::pump`]. Gives the end state when the
+    /// run is over. A state equal to the last one reported is not reported
+    /// again.
+    fn on_push(
+        &mut self,
+        conn: &Connection,
+        msg: BoxMsg,
+        on: &mut dyn FnMut(Progress),
+        last: &mut Option<StateMsg>,
+    ) -> Result<Option<StateMsg>, ClientError> {
+        match msg {
+            BoxMsg::Want { run_id, index } if run_id == self.run_id => {
+                // An old want: the box has this chunk already.
+                if index >= self.next {
                     self.send(conn, index)?;
                     on(Progress::Uploading {
                         chunks_sent: self.next,
                         chunks_total: self.chunks_total(),
                     });
                 }
-                BoxMsg::State(state) => {
-                    if state == last {
-                        continue;
-                    }
-                    last = state.clone();
-                    on(Progress::State(state.clone()));
-                    if self.is_end(&state) {
-                        return Ok(state);
-                    }
-                }
-                BoxMsg::Event(event) => on(Progress::Event(event)),
-                _ => {}
             }
+            BoxMsg::State(state) => {
+                if last.as_ref() != Some(&state) {
+                    *last = Some(state.clone());
+                    on(Progress::State(state.clone()));
+                }
+                if self.is_end(&state) {
+                    return Ok(Some(state));
+                }
+            }
+            BoxMsg::Event(event) => on(Progress::Event(event)),
+            _ => {}
         }
+        Ok(None)
     }
 
     /// Go on after a reconnect, on the new connection: read the state, check

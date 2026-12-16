@@ -360,17 +360,13 @@ fn pump_passes_events_to_the_caller() {
     s.start(&conn).unwrap();
 
     let mut events: Vec<Event> = Vec::new();
-    let mut pressed = false;
     let end = with_watchdog(
         Duration::from_secs(10),
         || fb.set_plotter_ready(true),
         || {
             s.pump(&conn, &mut |p| match p {
                 // The run waits in sent; the person presses the button.
-                Progress::State(m) if m.state == State::Sent && !pressed => {
-                    pressed = true;
-                    fb.press();
-                }
+                Progress::State(m) if m.state == State::Sent => fb.press(),
                 Progress::Event(e) => {
                     events.push(e);
                     conn.request(
@@ -551,4 +547,36 @@ fn pump_returns_the_state_when_the_box_has_another_run() {
     )
     .unwrap();
     assert_eq!(end.run_id.as_deref(), Some("run-a"));
+}
+
+#[test]
+fn pump_reports_states_in_order() {
+    let fb = FakeBox::start(config()).unwrap();
+    let (conn, hello) = open(&fb);
+    let run = gpgl_job(40_000, 15, Coords::Walk);
+    let mut s = sender_with(&hello, "run-o", &run, 4_000);
+    assert!(s.is_streamed());
+    hold(&conn);
+    s.load(&conn).unwrap();
+    s.start(&conn).unwrap();
+    let (end, seen) = pump_to_end(&mut s, &conn);
+    assert_eq!(end.state, State::Done);
+    let states: Vec<State> = seen
+        .iter()
+        .filter_map(|p| match p {
+            Progress::State(m) => Some(m.state),
+            _ => None,
+        })
+        .collect();
+    // A state the box left is never reported after a newer one.
+    let first_running = states.iter().position(|s| *s == State::Running);
+    let last_loaded = states.iter().rposition(|s| *s == State::Loaded);
+    if let (Some(r), Some(l)) = (first_running, last_loaded) {
+        assert!(l < r, "{states:?}");
+    }
+    assert_eq!(
+        states.iter().filter(|s| **s == State::Done).count(),
+        1,
+        "{states:?}"
+    );
 }

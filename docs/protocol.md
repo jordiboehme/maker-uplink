@@ -167,7 +167,7 @@ The key itself never travels.
 - A `busy` answer (to `hold`, `upload` and so on) has two more fields: `holder` `{"job_id","job_name","holder_name"}`, and `away_s`: the seconds since the holder last had a connection that held the box, or null while it has one. An app shows them to the person, and warns that material may still be on the mat.
 - **`release`** `{"job_id","holder_id"}`: answer ok, or `not_holder`.
 - **`upload`** `{"run_id","name","kind":"stream","size","sha256","chunks"}`: answer ok. Needs the hold and the state `idle` or `done`. When another app holds the box, the answer is `busy` with `holder`. When nobody holds it, the answer is `not_holder`. A `kind` other than `stream` gets `kind`. `size` and `sha256` are of the whole raw run. A run id that was started before gets `state`; each run needs a new id. In `done` an upload starts loading again.
-- **`chunk`** `{"run_id","index","size","packed_size","sha256"}`, followed by `ceil(packed_size / 65518)` data frames (kind `0x02`) that together hold the packed bytes (see Frames). The box reads all the frames first. Then it answers in this order:
+- **`chunk`** `{"run_id","index","size","packed_size","sha256"}`, followed by `ceil(packed_size / 65518)` data frames (kind `0x02`) that together hold the packed bytes (see Frames). The box reads all the frames first. A `chunk` without a number in `packed_size` gets `bad_request` and the box reads no frames; a data frame after it ends the connection. Then it answers in this order:
   1. A missing field gets `bad_request`. A `run_id` that is not the box's run gets `unknown_run`.
   2. An index at or past `chunks` (from `upload`) gets `bad_request`.
   3. An index that is already stored or sent gets ok with `"duplicate":true`, and the data is discarded.
@@ -176,7 +176,7 @@ The key itself never travels.
   6. A chunk that comes while both slots are full gets `state`; the app waits for `want`.
   7. The chunk check (see Chunks). It answers ok, or `chunk_check`.
 
-  When the check fails before the start, the run is dropped and the state is `idle` with the reason `chunk_check`. When it fails after the start, the run fails at the chunk boundary before the bad chunk: the chunk that is being sent (it was checked) finishes, nothing after it is sent, not even `H`, and the run is `failed` with the reason `chunk_check`. A stalled run fails at once. A paused run stays paused; after `resume` it finishes its chunk and fails. From the bad chunk on, `chunk_next` is null, the box sends no `want` for this run and every further `chunk` of it gets `state`.
+  When the check fails before the start, the run is dropped and the state is `idle` with the reason `chunk_check`. When it fails after the start, the run fails at the chunk boundary before the bad chunk: the chunk that is being sent (it was checked) finishes, nothing after it is sent, not even `H`, and the run is `failed` with the reason `chunk_check`. When no checked chunk is left to send (the run is stalled, or was paused while stalled), it fails at once. Otherwise a paused run stays paused; after `resume` it finishes its chunk and fails. From the bad chunk on, `chunk_next` is null, the box sends no `want` for this run and every further `chunk` of it gets `state`.
 - **`start`**, **`pause`**, **`resume`**, **`stop`**, each with `{"run_id"}`: answer ok. Repeating one on the same run has no second effect and still answers ok. `start` needs the state `loaded`. A run id can be started once. Only the holder may start and resume; any other app gets `state`. Any app may pause and stop. `pause` works in `running` and `stalled`. `stop` on a loaded run that was not started drops it: the state is `idle` with the reason `stopped`. When the box has no run, these get `state`. A `run_id` that is not the box's run gets `unknown_run`. The same holds for `reset_done` and `machine_stopped`.
 - **`reset_done`** `{"run_id"}`: the person reset the plotter with its own button. Allowed in `failed` or `stopped`, and only after the box saw the plotter disconnect and connect again since the run ended. Then the state is `idle`. Otherwise the answer is `state`. Any connection may send it, no hold needed. A repeat of a reset that worked answers ok and has no second effect, until the next upload. In any other `idle` the answer is `state`.
 - **`machine_stopped`** `{"run_id"}`: the person says the plotter stopped moving. In `sent` the state becomes `done`. Elsewhere the answer is `state`. Any connection may send it, no hold needed. A repeat answers ok and has no second effect.
@@ -202,7 +202,7 @@ The state names are `no_machine` (nothing plugged in), `idle`, `loaded`, `runnin
 | no_machine | plotter plugged in | idle |
 | running | next chunk not there at a chunk boundary | stalled |
 | stalled | the chunk arrived and was checked | running |
-| running, stalled, paused | a chunk fails its check | failed at the chunk boundary before the bad chunk: the chunk that is being sent finishes, nothing after it is sent, not even `H`. Stalled fails at once. Paused stays paused until `resume`, then finishes its chunk and fails |
+| running, stalled, paused | a chunk fails its check | failed at the chunk boundary before the bad chunk: the chunk that is being sent finishes, nothing after it is sent, not even `H`. With no checked chunk left to send (stalled, or paused while stalled) it fails at once. Otherwise paused stays paused until `resume`, then finishes its chunk and fails |
 | running, stalled, paused | the whole run fails its check (`run_check`, when the last chunk arrives) | failed at once, like a write error: nothing more is sent |
 | running | last command accepted | sent |
 | sent | plotter ready, or `machine_stopped` (the person says it stopped) | done |
@@ -299,7 +299,7 @@ Before that time, or while a run is active, `take_over` gets `busy`, like a `hol
 
 A short press on the box does one thing, in this order: it confirms a pairing that waits for it; else it pauses a running or stalled run; else it sends `event` to the holder when a wait with a `wait_id` is set. Otherwise it does nothing.
 
-For the first second after a wait begins (a `waiting` that sets or replaces a wait), a press does nothing for that wait: it sends no `event`. So a late double press starts nothing. This is a rule of the box. The fake box in the client crate does not have it.
+For the first second after a wait begins (a `waiting` that sets or replaces a wait), a press does nothing for that wait: it sends no `event`. So a late double press starts nothing. A press that pauses a run or confirms a pairing works as always. This is a rule of the box. The fake box in the client crate does not have it.
 
 The holder is one running app, not only one key. A window and a command-line tool can share a key, so `holder_id` (random per process) tells them apart. Only the holder gets button events.
 
