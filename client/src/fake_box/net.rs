@@ -62,6 +62,8 @@ pub(crate) struct Hooks {
     /// Close the connection after this many data frames of the next chunk
     /// that has more.
     pub(crate) drop_after_data_frames: Option<usize>,
+    /// Wait this long before reading each data frame, like a slow link.
+    pub(crate) data_frame_delay: Duration,
 }
 
 pub(crate) struct Inner {
@@ -390,9 +392,12 @@ impl Reader<'_> {
 fn read_chunk_data(shared: &Shared, reader: &mut Reader<'_>, packed: u64) -> Option<ChunkData> {
     let frames = packed.div_ceil(MAX_DATA as u64);
     let keep = packed <= shared.slot_bytes as u64;
-    let drop_after = shared.with(|inner| match inner.hooks.drop_after_data_frames {
-        Some(n) if (n as u64) < frames => inner.hooks.drop_after_data_frames.take(),
-        _ => None,
+    let (drop_after, delay) = shared.with(|inner| {
+        let drop_after = match inner.hooks.drop_after_data_frames {
+            Some(n) if (n as u64) < frames => inner.hooks.drop_after_data_frames.take(),
+            _ => None,
+        };
+        (drop_after, inner.hooks.data_frame_delay)
     });
     let mut data = Vec::new();
     let mut sizes = Vec::new();
@@ -402,6 +407,9 @@ fn read_chunk_data(shared: &Shared, reader: &mut Reader<'_>, packed: u64) -> Opt
     for i in 0..frames {
         if drop_after == Some(i as usize) {
             return None;
+        }
+        if !delay.is_zero() {
+            thread::sleep(delay);
         }
         // A JSON frame here ends the connection.
         let Some(Plain::Data(d)) = reader.next() else {

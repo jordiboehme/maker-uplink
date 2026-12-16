@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -43,6 +44,41 @@ pub const KEEPALIVE: Duration = Duration::from_secs(10);
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// A write that does not go through in this time fails.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The reader looks at the clock at least this often.
+const READ_POLL: Duration = Duration::from_secs(1);
+
+/// When the last chunk data frame went out completely. A box that reads a
+/// long chunk sends nothing until it has all of it, and the keepalive cannot
+/// ping while the chunk is written. So the reader counts its silence from the
+/// later of the last frame it got and this time. Keepalive pings and other
+/// JSON requests do not count: a write of a few bytes goes into the socket
+/// buffer even when the box is gone.
+struct WriteClock {
+    start: Instant,
+    /// Nanoseconds after `start`; 0 means never.
+    last_data: AtomicU64,
+}
+
+impl WriteClock {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last_data: AtomicU64::new(0),
+        }
+    }
+
+    fn data_written(&self) {
+        let nanos = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last_data.store(nanos.max(1), Ordering::SeqCst);
+    }
+
+    fn last_data(&self) -> Option<Instant> {
+        match self.last_data.load(Ordering::SeqCst) {
+            0 => None,
+            n => Some(self.start + Duration::from_nanos(n)),
+        }
+    }
+}
 
 /// How often the connection pings and when it gives up. The defaults are the
 /// protocol's: 10 s and 30 s. Shorter values are for tests.
@@ -120,6 +156,7 @@ struct Writer {
     buf: Vec<u8>,
     /// When the last request went out.
     last_sent: Instant,
+    clock: Arc<WriteClock>,
 }
 
 impl Writer {
@@ -222,7 +259,9 @@ impl Connection {
     /// does not match.
     ///
     /// When no request was sent for 10 s the connection sends `state`, and it
-    /// counts as dead after 30 s without a frame from the box.
+    /// counts as dead after 30 s without a frame from the box. While a chunk is
+    /// written, the 30 s count from the end of its last data frame that went
+    /// out, when that is later.
     pub fn open(
         addr: SocketAddr,
         creds: &Credentials,
@@ -353,8 +392,11 @@ impl Connection {
             }
         };
 
-        stream.set_read_timeout(Some(timing.read_timeout))?;
+        // The reader wakes up often enough to check the time itself.
+        let poll = (timing.read_timeout / 4).clamp(Duration::from_millis(1), READ_POLL);
+        stream.set_read_timeout(Some(poll))?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+        let clock = Arc::new(WriteClock::new());
         let read_half = stream.try_clone()?;
         let write_half = stream.try_clone()?;
         let pending = Arc::new(Mutex::new(Pending::default()));
@@ -362,9 +404,13 @@ impl Connection {
         let reader = {
             let noise = noise.clone();
             let pending = pending.clone();
+            let clock = clock.clone();
+            let read_timeout = timing.read_timeout;
             thread::Builder::new()
                 .name("maker-uplink-reader".into())
-                .spawn(move || read_loop(read_half, &noise, &pending, &push_tx))?
+                .spawn(move || {
+                    read_loop(read_half, &noise, &pending, &push_tx, &clock, read_timeout)
+                })?
         };
         let writer = Arc::new(Mutex::new(Writer {
             stream: write_half,
@@ -374,6 +420,7 @@ impl Connection {
             broken: false,
             buf: vec![0u8; MAX_MESSAGE],
             last_sent: Instant::now(),
+            clock,
         }));
         let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
         let keepalive = {
@@ -511,9 +558,13 @@ impl Connection {
                 }
                 p.waiters.insert(req, tx);
             }
-            let sent = w
-                .send(&plaintext)
-                .and_then(|()| frames.iter().try_for_each(|d| w.send(&data_plain(d))));
+            let sent = w.send(&plaintext).and_then(|()| {
+                frames.iter().try_for_each(|d| {
+                    w.send(&data_plain(d))?;
+                    w.clock.data_written();
+                    Ok(())
+                })
+            });
             if sent.is_err() {
                 // A cut frame breaks the stream: send nothing more.
                 w.broken = true;
@@ -609,19 +660,72 @@ fn decrypt(
     Plain::decode(&buf[..n]).map_err(|e| ClientError::Protocol(e.to_string()))
 }
 
-/// The reader thread. Ends on a dead socket (error, end of stream or 30 s
-/// without data) or on a message it cannot read. Then every waiting request
-/// gets [`ClientError::Disconnected`] and the pushes end.
+/// Reads whole frames from a socket with a short read timeout. A timeout in
+/// the middle of a frame loses nothing: the bytes wait in `buf`.
+struct FrameReader {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl FrameReader {
+    /// The next frame, `None` when the read timed out first, or an error when
+    /// the socket failed or ended.
+    fn next(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            if self.buf.len() >= 2 {
+                let len = usize::from(u16::from_be_bytes([self.buf[0], self.buf[1]]));
+                if self.buf.len() >= 2 + len {
+                    let frame = self.buf[2..2 + len].to_vec();
+                    self.buf.drain(..2 + len);
+                    return Ok(Some(frame));
+                }
+            }
+            let mut tmp = [0u8; 16 * 1024];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e) if is_timeout(&e) => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// The reader thread. Ends on a dead socket (an error, the end of the
+/// stream, or `read_timeout` without a frame from the box, counted from the
+/// end of the last chunk data write when that is later) or on a message it
+/// cannot read. Then every waiting request gets
+/// [`ClientError::Disconnected`] and the pushes end.
 fn read_loop(
-    mut stream: TcpStream,
+    stream: TcpStream,
     noise: &StatelessTransportState,
     pending: &Mutex<Pending>,
     pushes: &Sender<BoxMsg>,
+    clock: &WriteClock,
+    read_timeout: Duration,
 ) {
     let mut buf = Zeroizing::new(vec![0u8; MAX_MESSAGE]);
+    let mut reader = FrameReader {
+        stream,
+        buf: Vec::new(),
+    };
     // Nonce 0 was the hello.
     let mut nonce = 1u64;
-    while let Ok(frame) = read_frame(&mut stream) {
+    let mut last_frame = Instant::now();
+    loop {
+        let frame = match reader.next() {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                let alive = clock.last_data().map_or(last_frame, |t| t.max(last_frame));
+                if alive.elapsed() >= read_timeout {
+                    break;
+                }
+                continue;
+            }
+            Err(_) => break,
+        };
+        last_frame = Instant::now();
         let plain = decrypt(noise, nonce, &frame, &mut buf);
         nonce += 1;
         let value = match plain {
@@ -651,7 +755,7 @@ fn read_loop(
             }
         }
     }
-    let _ = stream.shutdown(Shutdown::Both);
+    let _ = reader.stream.shutdown(Shutdown::Both);
     let mut p = lock(pending);
     p.dead = true;
     // Dropping the senders wakes every waiter with Disconnected.

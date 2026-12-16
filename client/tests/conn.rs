@@ -476,3 +476,96 @@ fn paired_key_keeps_its_key_out_of_debug() {
     let back: PairedKey = serde_json::from_value(json).unwrap();
     assert!(back == key);
 }
+
+/// Bytes that do not pack, without ESC and ETX, then ETX.
+fn noise_run(len: usize) -> Vec<u8> {
+    let mut x = 0x2545_f491_u32;
+    let mut run: Vec<u8> = (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x % 251) as u8 + 4
+        })
+        .collect();
+    run.push(0x03);
+    run
+}
+
+/// A box with big slots, a slow link and short timings on the app side.
+fn slow_link(delay: Duration, read_timeout: Duration) -> (FakeBox, Connection) {
+    let fb = FakeBox::start(FakeBoxConfig {
+        keys: vec![paired(KEY_ID, KEY)],
+        slot_bytes: 16 << 20,
+        chunk_max_bytes: 16 << 20,
+        ..FakeBoxConfig::default()
+    })
+    .unwrap();
+    fb.set_data_frame_delay(delay);
+    let timing = Timing {
+        keepalive: Duration::from_millis(100),
+        read_timeout,
+    };
+    let (conn, _) = Connection::open_with(fb.addr(), &keyed(KEY_ID, KEY), T, timing).unwrap();
+    conn.request(
+        Request::Hold {
+            job_id: "j1".into(),
+            job_name: "Slow".into(),
+            holder_id: "h1".into(),
+            holder_name: "Desk".into(),
+            take_over: false,
+        },
+        T,
+    )
+    .unwrap();
+    (fb, conn)
+}
+
+fn upload_one_chunk(conn: &Connection, p: &maker_uplink_client::chunks::PreparedRun) {
+    conn.request(
+        Request::Upload {
+            run_id: "r1".into(),
+            name: "Slow".into(),
+            kind: "stream".into(),
+            size: p.size,
+            sha256: p.sha256.iter().map(|b| format!("{b:02x}")).collect(),
+            chunks: p.chunks.len() as u32,
+        },
+        T,
+    )
+    .unwrap();
+}
+
+#[test]
+fn long_chunk_on_a_slow_link_is_not_a_dead_link() {
+    // About 100 frames at 30 ms each: the box is silent for about 3 s while
+    // the app still writes. That is twice the read timeout. The read timeout
+    // still leaves the box time to unpack and hash 6 MB in a debug build.
+    let (fb, conn) = slow_link(Duration::from_millis(30), Duration::from_millis(1500));
+    let run = noise_run(6 << 20);
+    let p = prepare_run(&run, Framing::Gpgl, 16 << 20, 16 << 20).unwrap();
+    assert_eq!(p.chunks.len(), 1);
+    assert!(p.chunks[0].packed.len() > 90 * 65518);
+    upload_one_chunk(&conn, &p);
+    let started = std::time::Instant::now();
+    assert!(!conn.send_chunk("r1", &p.chunks[0], T).unwrap());
+    assert!(started.elapsed() > Duration::from_millis(2500));
+    drop(fb);
+}
+
+#[test]
+fn silent_box_after_a_chunk_is_a_dead_link() {
+    // The box takes 5 s to read the one frame. The app's writes are done at
+    // once, and its keepalive pings do not count as life from the box.
+    let (fb, conn) = slow_link(Duration::from_secs(5), Duration::from_millis(400));
+    let run = noise_run(1000);
+    let p = prepare_run(&run, Framing::Gpgl, 16 << 20, 16 << 20).unwrap();
+    upload_one_chunk(&conn, &p);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        conn.send_chunk("r1", &p.chunks[0], T).unwrap_err(),
+        ClientError::Disconnected
+    );
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    drop(fb);
+}

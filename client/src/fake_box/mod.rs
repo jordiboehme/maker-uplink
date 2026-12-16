@@ -29,6 +29,7 @@
 //! - [`FakeBox::corrupt_next_ct`]: send a broken ML-KEM ciphertext.
 //! - [`FakeBox::drop_after_data_frames`], [`FakeBox::drop_connections`]: lose
 //!   the network.
+//! - [`FakeBox::set_data_frame_delay`]: a slow link.
 
 mod machine;
 mod net;
@@ -314,6 +315,13 @@ impl FakeBox {
     pub fn drop_after_data_frames(&self, n: usize) {
         self.shared
             .with(|inner| inner.hooks.drop_after_data_frames = Some(n));
+    }
+
+    /// Wait this long before reading each data frame of a chunk, like a slow
+    /// link. Zero (the start value) reads at once.
+    pub fn set_data_frame_delay(&self, delay: Duration) {
+        self.shared
+            .with(|inner| inner.hooks.data_frame_delay = delay);
     }
 
     /// Close every connection, as if the box lost its Wi-Fi for a moment.
