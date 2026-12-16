@@ -35,7 +35,7 @@ use std::time::Duration;
 use crate::chunks::{Framing, PreparedRun, prepare_run};
 use crate::conn::Connection;
 use crate::error::ClientError;
-use crate::messages::{BoxMsg, ErrorCode, Hello, Request, State, StateMsg};
+use crate::messages::{BoxMsg, ErrorCode, Event, Hello, Request, State, StateMsg};
 
 /// How long one request of a run may take, a chunk included. A box that
 /// unpacks and checks a large chunk needs a moment.
@@ -62,6 +62,9 @@ pub enum Progress {
     Uploading { chunks_sent: u32, chunks_total: u32 },
     /// The box pushed its state.
     State(StateMsg),
+    /// The person pressed the button or used Home Assistant while a wait was
+    /// set. Comes only to the holder.
+    Event(Event),
 }
 
 /// Sends one run to a box.
@@ -76,6 +79,11 @@ pub struct RunSender {
     /// The state that [`RunSender::resume_on`] read. No push comes for it, so
     /// [`RunSender::pump`] looks at it first.
     resumed: Option<StateMsg>,
+    /// How long one request may take.
+    timeout: Duration,
+    /// An earlier call failed, so the box may have used a `want` that this
+    /// sender never answered. [`RunSender::pump`] reads the state first.
+    resync: bool,
 }
 
 impl RunSender {
@@ -87,7 +95,15 @@ impl RunSender {
             name,
             next: 0,
             resumed: None,
+            timeout: RUN_REQUEST_TIMEOUT,
+            resync: false,
         }
+    }
+
+    /// How long one request of this run may take, a chunk included. The
+    /// default is [`RUN_REQUEST_TIMEOUT`].
+    pub fn set_request_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
     }
 
     /// Cut a run into chunks with the limits and the framing rule from the
@@ -135,7 +151,15 @@ impl RunSender {
     /// or 2 chunks), until the box says `loaded`. Needs the hold.
     ///
     /// Start the run within 60 s, or the box drops it.
+    ///
+    /// While it runs it must be the only reader of [`Connection::pushes`].
     pub fn load(&mut self, conn: &Connection) -> Result<(), ClientError> {
+        let r = self.load_inner(conn);
+        self.resync = r.is_err();
+        r
+    }
+
+    fn load_inner(&mut self, conn: &Connection) -> Result<(), ClientError> {
         self.next = 0;
         self.resumed = None;
         conn.request(
@@ -147,7 +171,7 @@ impl RunSender {
                 sha256: hex(&self.prepared.sha256),
                 chunks: self.chunks_total(),
             },
-            RUN_REQUEST_TIMEOUT,
+            self.timeout,
         )?;
         // Pushes come in order with the answers, so every push before this
         // answer is about an earlier run.
@@ -161,7 +185,7 @@ impl RunSender {
         while self.next < self.load_chunks() {
             self.send(conn, self.next)?;
         }
-        let state = state_of(conn)?;
+        let state = state_of(conn, self.timeout)?;
         self.check_run(&state)?;
         if state.state == State::Loaded {
             return Ok(());
@@ -187,7 +211,7 @@ impl RunSender {
             Request::Start {
                 run_id: self.run_id.clone(),
             },
-            RUN_REQUEST_TIMEOUT,
+            self.timeout,
         )?;
         Ok(())
     }
@@ -205,13 +229,39 @@ impl RunSender {
     /// the person may confirm that it stopped; sending `machine_stopped` is the
     /// caller's choice, so `pump` reports `sent` and keeps waiting.
     ///
+    /// An `event` (a button press or a Home Assistant action while a wait is
+    /// set) is passed on as [`Progress::Event`]. Other pushes are skipped.
+    ///
+    /// While it runs `pump` must be the only reader of [`Connection::pushes`]:
+    /// the box asks for each chunk only once, so a `want` that someone else
+    /// takes is lost and a streamed run would wait for ever.
+    ///
     /// Fails with [`ClientError::Disconnected`] when the connection drops.
-    /// Then open a new connection and call [`RunSender::resume_on`].
+    /// Then open a new connection and call [`RunSender::resume_on`], or call
+    /// `pump` on it at once. After any error (a [`ClientError::Timeout`] of a
+    /// chunk, for example) the next `pump` first does what
+    /// [`RunSender::resume_on`] does, because the box may have used a `want`
+    /// that was never answered.
     pub fn pump(
         &mut self,
         conn: &Connection,
         on: &mut dyn FnMut(Progress),
     ) -> Result<StateMsg, ClientError> {
+        let r = self.pump_inner(conn, on);
+        if r.is_err() {
+            self.resync = true;
+        }
+        r
+    }
+
+    fn pump_inner(
+        &mut self,
+        conn: &Connection,
+        on: &mut dyn FnMut(Progress),
+    ) -> Result<StateMsg, ClientError> {
+        if self.resync {
+            self.resume_on(conn)?;
+        }
         if let Some(state) = self.resumed.take() {
             on(Progress::State(state.clone()));
             if self.is_end(&state) {
@@ -241,6 +291,7 @@ impl RunSender {
                         return Ok(state);
                     }
                 }
+                BoxMsg::Event(event) => on(Progress::Event(event)),
                 _ => {}
             }
         }
@@ -255,12 +306,19 @@ impl RunSender {
     /// `hold` on this connection before [`RunSender::start`] or `resume`.
     ///
     /// Fails with [`ClientError::Protocol`] when the box has another run or no
-    /// run.
+    /// run. After an error, call it again or call [`RunSender::pump`], which
+    /// then does the same first.
     pub fn resume_on(&mut self, conn: &Connection) -> Result<(), ClientError> {
-        let state = state_of(conn)?;
+        let r = self.resume_inner(conn);
+        self.resync = r.is_err();
+        r
+    }
+
+    fn resume_inner(&mut self, conn: &Connection) -> Result<(), ClientError> {
+        let state = state_of(conn, self.timeout)?;
         self.check_run(&state)?;
         if let Some(index) = state.chunk_next {
-            if index > self.chunks_total() {
+            if index >= self.chunks_total() {
                 return Err(ClientError::Protocol(format!(
                     "The box wants chunk {index}, but run {} has only {} chunks.",
                     self.run_id,
@@ -304,7 +362,7 @@ impl RunSender {
                 self.chunks_total()
             ))
         })?;
-        conn.send_chunk(&self.run_id, chunk, RUN_REQUEST_TIMEOUT)?;
+        conn.send_chunk(&self.run_id, chunk, self.timeout)?;
         self.next = self.next.max(index + 1);
         Ok(())
     }
@@ -340,8 +398,8 @@ impl RunSender {
 }
 
 /// Ask the box for its state.
-fn state_of(conn: &Connection) -> Result<StateMsg, ClientError> {
-    let answer = conn.request(Request::State, RUN_REQUEST_TIMEOUT)?;
+fn state_of(conn: &Connection, timeout: Duration) -> Result<StateMsg, ClientError> {
+    let answer = conn.request(Request::State, timeout)?;
     let value = answer
         .get("state")
         .cloned()

@@ -1,10 +1,12 @@
 //! Sending a run to the fake box with `RunSender`.
 
+use std::sync::mpsc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use maker_uplink_client::chunks::{Framing, prepare_run};
 use maker_uplink_client::fake_box::{FakeBox, FakeBoxConfig};
-use maker_uplink_client::messages::{Hello, Request, State, StateMsg};
+use maker_uplink_client::messages::{Event, Hello, Request, State, StateMsg};
 use maker_uplink_client::{
     ClientError, Connection, Credentials, PairedKey, Progress, RunSender, RunSpec,
 };
@@ -157,12 +159,13 @@ fn whole_run_arrives_byte_for_byte() {
 
 #[test]
 fn streamed_50_mb_run_arrives() {
-    let t0 = Instant::now();
     let fb = FakeBox::start(config()).unwrap();
     fb.set_speed(u64::MAX);
     let (conn, hello) = open(&fb);
     assert_eq!(hello.limits.chunk_max_bytes, 8 * 1024 * 1024);
     let run = gpgl_job(50 * 1024 * 1024, 2, Coords::Walk);
+    // Time what the client and the box do, not making up the test job.
+    let t0 = Instant::now();
     assert!(run.starts_with(b"\x1b\x04"));
     assert!(run.ends_with(b"H\x03"));
     let mut s = sender(&hello, "run-50", &run);
@@ -316,4 +319,136 @@ fn pump_returns_when_the_loaded_run_is_dropped() {
     let (end, _) = pump_to_end(&mut s, &conn);
     assert_eq!(end.state, State::Idle);
     assert_eq!(end.reason.as_deref(), Some("not started"));
+}
+
+/// Run `f`; if it has not finished after `after`, call `rescue` so a test
+/// that would hang fails instead.
+fn with_watchdog<R>(after: Duration, rescue: impl FnOnce() + Send, f: impl FnOnce() -> R) -> R {
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            if done_rx.recv_timeout(after).is_err() {
+                rescue();
+            }
+        });
+        let r = f();
+        drop(done_tx);
+        r
+    })
+}
+
+#[test]
+fn pump_passes_events_to_the_caller() {
+    let fb = FakeBox::start(config()).unwrap();
+    fb.set_plotter_ready(false);
+    let (conn, hello) = open(&fb);
+    let run = gpgl_job(20_000, 9, Coords::Walk);
+    let mut s = sender(&hello, "run-e", &run);
+    hold(&conn);
+    conn.request(
+        Request::Waiting {
+            wait_id: Some("w-1".into()),
+            job: "Test job".into(),
+            step: "Check the cut".into(),
+            actions: vec!["continue".into()],
+        },
+        T,
+    )
+    .unwrap();
+    s.load(&conn).unwrap();
+    s.start(&conn).unwrap();
+
+    let mut events: Vec<Event> = Vec::new();
+    let end = with_watchdog(
+        Duration::from_secs(10),
+        || fb.set_plotter_ready(true),
+        || {
+            s.pump(&conn, &mut |p| match p {
+                // The run waits in sent; the person presses the button.
+                Progress::State(m) if m.state == State::Sent => fb.press(),
+                Progress::Event(e) => {
+                    events.push(e);
+                    conn.request(
+                        Request::MachineStopped {
+                            run_id: "run-e".into(),
+                        },
+                        T,
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            })
+            .unwrap()
+        },
+    );
+    assert_eq!(end.state, State::Done);
+    assert_eq!(events.len(), 1, "events: {events:?}");
+    assert_eq!(events[0].wait_id, "w-1");
+    assert_eq!(events[0].source, "button");
+}
+
+#[test]
+fn pump_after_a_chunk_timeout_does_not_hang() {
+    let fb = FakeBox::start(config()).unwrap();
+    let (conn, hello) = open(&fb);
+    let run = gpgl_job(40_000, 10, Coords::Walk);
+    let mut s = sender_with(&hello, "run-t", &run, 4_000);
+    assert!(s.is_streamed());
+    hold(&conn);
+    s.load(&conn).unwrap();
+    s.start(&conn).unwrap();
+    // The answer to the next chunk comes only after the next request.
+    s.set_request_timeout(Duration::from_millis(300));
+    fb.hold_next_answer();
+    let err = s.pump(&conn, &mut |_| {}).unwrap_err();
+    assert_eq!(err, ClientError::Timeout);
+    assert!(fb.wait_answer_held(T));
+
+    // The link is still up. The box asked for that chunk once and will not
+    // ask again, so pump must find its place by itself.
+    s.set_request_timeout(T);
+    let end = with_watchdog(
+        Duration::from_secs(10),
+        || fb.drop_connections(),
+        || s.pump(&conn, &mut |_| {}),
+    )
+    .unwrap();
+    assert_eq!(end.state, State::Done);
+    assert_eq!(fb.received(), run);
+    assert_eq!(fb.duplicates(), 0);
+}
+
+#[test]
+fn pump_after_a_failed_resume_does_not_hang() {
+    let fb = FakeBox::start(config()).unwrap();
+    let (conn, hello) = open(&fb);
+    let run = gpgl_job(40_000, 11, Coords::Walk);
+    let mut s = sender_with(&hello, "run-q", &run, 4_000);
+    hold(&conn);
+    s.load(&conn).unwrap();
+    s.start(&conn).unwrap();
+    assert!(fb.wait_state(State::Stalled, T));
+    // The want for the next chunk went to this connection; nobody answers.
+    fb.drop_connections();
+    drop(conn);
+
+    let (conn2, _) = open(&fb);
+    // The answer to resume's state request comes too late.
+    s.set_request_timeout(Duration::from_millis(300));
+    fb.hold_next_answer();
+    assert_eq!(s.resume_on(&conn2).unwrap_err(), ClientError::Timeout);
+    assert!(fb.wait_answer_held(T));
+
+    // The box will not ask for the missing chunk again, so pump must find its
+    // place by itself.
+    s.set_request_timeout(T);
+    let end = with_watchdog(
+        Duration::from_secs(10),
+        || fb.drop_connections(),
+        || s.pump(&conn2, &mut |_| {}),
+    )
+    .unwrap();
+    assert_eq!(end.state, State::Done);
+    assert_eq!(fb.received(), run);
+    assert_eq!(fb.duplicates(), 0);
 }

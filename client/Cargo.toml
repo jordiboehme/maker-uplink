@@ -34,3 +34,8 @@ required-features = ["fake-box"]
 [[test]]
 name = "run"
 required-features = ["fake-box"]
+
+# Deflate and SHA-256 live in dependencies; unoptimized they make the
+# 50 MiB run test slow in debug builds.
+[profile.dev.package."*"]
+opt-level = 2
