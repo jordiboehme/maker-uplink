@@ -105,6 +105,10 @@ struct Run {
     loaded_at: Option<Instant>,
     /// The last chunk index the box asked for with `want`.
     last_want: Option<u32>,
+    /// A chunk failed its check after the start. The chunk that is being sent
+    /// finishes, then the run fails with this reason. No more chunks are
+    /// taken.
+    failing: Option<String>,
 }
 
 pub(crate) struct Machine {
@@ -267,7 +271,7 @@ impl Machine {
             bytes_sent: run.map_or(0, |r| r.bytes_sent),
             chunks_total: run.map_or(0, |r| r.chunks_total),
             chunk_next: run
-                .filter(|r| r.active && loading && r.next < r.chunks_total)
+                .filter(|r| r.active && r.failing.is_none() && loading && r.next < r.chunks_total)
                 .map(|r| r.next),
             reason: self.reason.clone(),
             holder: self.holder.as_ref().map(|h| Holder {
@@ -775,6 +779,7 @@ impl Machine {
             active: true,
             loaded_at: None,
             last_want: None,
+            failing: None,
         });
         Value::Object(ok(req))
     }
@@ -816,7 +821,7 @@ impl Machine {
             m.insert("duplicate".into(), true.into());
             return Value::Object(m);
         }
-        if !run.active {
+        if !run.active || run.failing.is_some() {
             return error(req, "state", "This run is over.");
         }
         if index != run.next {
@@ -838,7 +843,7 @@ impl Machine {
             _ => None,
         };
         let Some(raw) = checked else {
-            self.check_failed("chunk_check", out);
+            self.chunk_check_failed(out);
             return error(
                 req,
                 "chunk_check",
@@ -1184,7 +1189,10 @@ impl Machine {
         loop {
             let run = self.run.as_mut().expect("a running run");
             let Some(slot) = run.slots.front_mut() else {
-                if run.next < run.chunks_total {
+                if let Some(reason) = run.failing.clone() {
+                    // The chunk boundary before the chunk that failed.
+                    self.fail(&reason, out);
+                } else if run.next < run.chunks_total {
                     self.budget = 0;
                     self.set_state(State::Stalled, out);
                 } else {
@@ -1229,6 +1237,7 @@ impl Machine {
             return;
         };
         if !run.active
+            || run.failing.is_some()
             || run.slots.len() >= SLOTS
             || run.next >= run.chunks_total
             || run.last_want == Some(run.next)
@@ -1265,6 +1274,24 @@ impl Machine {
             self.set_state(State::Idle, out);
         } else {
             self.fail(reason, out);
+        }
+    }
+
+    /// A chunk failed its check. Before the start the run is dropped. After
+    /// the start the chunk that is being sent finishes and the run fails at the
+    /// chunk boundary before the bad chunk: nothing after it is sent, not even
+    /// `H`. With no chunk in a slot (stalled) that is at once. A paused run
+    /// stays paused; after `resume` it finishes its chunk and fails.
+    fn chunk_check_failed(&mut self, out: &mut Vec<Out>) {
+        let started = matches!(
+            self.state,
+            State::Running | State::Stalled | State::Paused
+        );
+        match self.run.as_mut() {
+            Some(run) if started && !run.slots.is_empty() => {
+                run.failing = Some("chunk_check".into());
+            }
+            _ => self.check_failed("chunk_check", out),
         }
     }
 
