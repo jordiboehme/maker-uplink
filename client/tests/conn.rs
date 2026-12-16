@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use maker_uplink_client::chunks::Chunk;
+use maker_uplink_client::conn::Timing;
 use maker_uplink_client::kem;
-use maker_uplink_client::messages::{ErrorCode, Request};
+use maker_uplink_client::messages::{ErrorCode, Holder, Request};
 use maker_uplink_client::wire::{IntroStatus, MAX_DATA};
 use maker_uplink_client::{ClientError, Connection, Credentials, PairedKey, pair};
 use serde_json::{Map, Value, json};
@@ -124,11 +125,87 @@ fn box_error_is_returned() {
         )
         .unwrap_err();
     assert!(
-        matches!(&err, ClientError::Box { code: ErrorCode::State, message } if message == "No run is loaded."),
+        matches!(&err, ClientError::Box { code: ErrorCode::State, message, holder: None } if message == "No run is loaded."),
         "{err:?}"
     );
     // The connection still works.
     conn.request(Request::State, T).unwrap();
+}
+
+#[test]
+fn busy_error_names_the_holder() {
+    let r = with_key();
+    let (conn, _) = Connection::open(r.addr, &keyed(KEY_ID, KEY), T).unwrap();
+    let err = conn
+        .request(
+            Request::Hold {
+                job_id: "j1".into(),
+                job_name: "Cards".into(),
+                holder_id: "h1".into(),
+                holder_name: "Desktop".into(),
+            },
+            T,
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ClientError::Box {
+            code: ErrorCode::Busy,
+            message: "Another app holds the box.".into(),
+            holder: Some(Holder {
+                job_id: "j9".into(),
+                job_name: "Stickers".into(),
+                holder_name: "Laptop".into(),
+            }),
+        }
+    );
+}
+
+/// Short timings: the box closes after 1 s without a frame, the client gives
+/// up after 1 s without a frame from the box.
+fn idle_responder() -> Responder {
+    Responder::start(Config {
+        keys: vec![(KEY_ID, KEY)],
+        idle_close: Some(Duration::from_secs(1)),
+        ..Config::default()
+    })
+}
+
+#[test]
+fn idle_connection_stays_open() {
+    let r = idle_responder();
+    let timing = Timing {
+        keepalive: Duration::from_millis(100),
+        read_timeout: Duration::from_secs(1),
+    };
+    let (conn, _) = Connection::open_with(r.addr, &keyed(KEY_ID, KEY), T, timing).unwrap();
+    // Three times the idle limit with no request from the test.
+    thread::sleep(Duration::from_millis(3500));
+    let answer = conn.request(Request::State, T).unwrap();
+    assert_eq!(answer["state"]["state"], "idle");
+}
+
+#[test]
+fn idle_connection_without_keepalive_dies() {
+    // The check above is not empty: without pings the box closes.
+    let r = idle_responder();
+    let timing = Timing {
+        keepalive: Duration::from_secs(600),
+        read_timeout: Duration::from_secs(600),
+    };
+    let (conn, _) = Connection::open_with(r.addr, &keyed(KEY_ID, KEY), T, timing).unwrap();
+    thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        conn.request(Request::State, T).unwrap_err(),
+        ClientError::Disconnected
+    );
+}
+
+#[test]
+fn default_timing_is_10_s_and_30_s() {
+    let t = Timing::default();
+    assert_eq!(t.keepalive, Duration::from_secs(10));
+    assert_eq!(t.read_timeout, Duration::from_secs(30));
 }
 
 #[test]

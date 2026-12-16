@@ -1,7 +1,7 @@
 //! The errors of the client.
 
 use crate::chunks::ChunkError;
-use crate::messages::{ErrorCode, PairFailReason};
+use crate::messages::{ErrorCode, Holder, PairFailReason};
 use crate::wire::IntroStatus;
 
 /// Everything that can go wrong when the client talks to a box.
@@ -20,7 +20,12 @@ pub enum ClientError {
     #[error("The box did not answer in time.")]
     Timeout,
     #[error("The box said no: {message}")]
-    Box { code: ErrorCode, message: String },
+    Box {
+        code: ErrorCode,
+        message: String,
+        /// Who holds the box, with `busy`.
+        holder: Option<Holder>,
+    },
     #[error("{}", pair_failed_text(*.0))]
     PairFailed(PairFailReason),
     #[error("The box sent something this app does not understand: {0}")]

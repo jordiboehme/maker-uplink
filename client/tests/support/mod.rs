@@ -28,6 +28,9 @@ pub struct Config {
     pub keys: Vec<([u8; 16], [u8; 32])>,
     /// Change one byte of `ct` in `paired`.
     pub corrupt_ct: bool,
+    /// Close a connection after this long without a frame from the app
+    /// (the box does this after 30 s).
+    pub idle_close: Option<std::time::Duration>,
 }
 
 #[derive(Default)]
@@ -168,6 +171,9 @@ fn serve(mut stream: TcpStream, config: &Config, seen: &Mutex<Seen>) {
     seen.lock().unwrap().handshake_hash = Some(hh);
     let ts = hs.into_transport_mode().unwrap();
     let mut reader = stream.try_clone().unwrap();
+    if config.idle_close.is_some() {
+        reader.set_read_timeout(config.idle_close).unwrap();
+    }
     let tx = Arc::new(Mutex::new(Tx { stream, ts }));
     send(&tx, hello());
 
@@ -195,6 +201,12 @@ fn serve(mut stream: TcpStream, config: &Config, seen: &Mutex<Seen>) {
                     }
                 }
             }
+            "hold" => send(
+                &tx,
+                json!({"type": "error", "req": req, "code": "busy",
+                       "message": "Another app holds the box.",
+                       "holder": {"job_id": "j9", "job_name": "Stickers", "holder_name": "Laptop"}}),
+            ),
             "start" => send(
                 &tx,
                 json!({"type": "error", "req": req, "code": "state", "message": "No run is loaded."}),

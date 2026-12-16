@@ -16,10 +16,6 @@ use crate::error::ClientError;
 use crate::kem::{self, KEM_NAME};
 use crate::messages::{BoxMsg, Paired, Request};
 
-/// While the app waits for the press, it asks for the state this often, so
-/// the connection does not look dead (the read timeout is 30 s).
-const KEEPALIVE: Duration = Duration::from_secs(10);
-
 /// Pair with the box at `addr`.
 ///
 /// Waits up to `timeout` for the person to press the button on the box. The
@@ -81,20 +77,14 @@ pub fn pair(addr: SocketAddr, app_name: &str, timeout: Duration) -> Result<Paire
 }
 
 fn wait_for_paired(conn: &Connection, deadline: Instant) -> Result<Paired, ClientError> {
+    // The connection sends its own keepalive while the person walks to the box.
     loop {
-        let wait = remaining(deadline)?.min(KEEPALIVE);
-        match conn.pushes().recv_timeout(wait) {
+        match conn.pushes().recv_timeout(remaining(deadline)?) {
             Ok(BoxMsg::Paired(p)) => return Ok(p),
             Ok(BoxMsg::PairFailed { reason }) => return Err(ClientError::PairFailed(reason)),
             // pair_wait, state and anything else: keep waiting.
             Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) => {
-                remaining(deadline)?;
-                // Only a lost connection matters here; any answer is fine.
-                if let Err(ClientError::Disconnected) = conn.request(Request::State, KEEPALIVE) {
-                    return Err(ClientError::Disconnected);
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => return Err(ClientError::Timeout),
             Err(RecvTimeoutError::Disconnected) => return Err(ClientError::Disconnected),
         }
     }

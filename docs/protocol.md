@@ -99,6 +99,10 @@ Error codes: `bad_request`, `unknown_type`, `state`, `busy`, `not_holder`, `chun
 
 Unknown fields are ignored on both sides. The `message` text is for people. Code must use `code`.
 
+## Keepalive
+
+The app sends a request at least every 10 s. When it has nothing else to send, it sends `state`. The box closes a connection after 30 s without a frame from the app. The app treats a connection as dead after 30 s without a frame from the box. `state` works on every connection, also on a pairing connection.
+
 ## Messages
 
 Vectors for every message below, in both directions: `docs/vectors/messages.json`.

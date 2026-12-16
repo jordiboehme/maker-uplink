@@ -37,10 +37,31 @@ const PROLOGUE: &[u8] = b"maker-uplink/1";
 pub const MAX_PLAINTEXT: usize = MAX_DATA + 1;
 /// Longest Noise message.
 const MAX_MESSAGE: usize = 65535;
+/// With no request for this long, the connection sends `state`.
+pub const KEEPALIVE: Duration = Duration::from_secs(10);
 /// A socket that brings nothing for this long is dead.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// A write that does not go through in this time fails.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often the connection pings and when it gives up. The defaults are the
+/// protocol's: 10 s and 30 s. Shorter values are for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timing {
+    /// Send `state` when no request was sent for this long.
+    pub keepalive: Duration,
+    /// Treat the connection as dead after this long without a frame.
+    pub read_timeout: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            keepalive: KEEPALIVE,
+            read_timeout: READ_TIMEOUT,
+        }
+    }
+}
 
 /// The key an app got from a box when it paired. Keep it secret.
 ///
@@ -97,6 +118,8 @@ struct Writer {
     /// A write failed or was cut short. Nothing more is sent.
     broken: bool,
     buf: Vec<u8>,
+    /// When the last request went out.
+    last_sent: Instant,
 }
 
 impl Writer {
@@ -112,17 +135,45 @@ impl Writer {
             .write_message(self.nonce, plaintext, &mut self.buf)
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.nonce += 1;
+        self.last_sent = Instant::now();
         write_frame(&mut self.stream, &self.buf[..n])
+    }
+
+    /// Send `state` as a keepalive. Nobody waits for the answer; the reader
+    /// drops it. Gives false when nothing can be sent any more.
+    fn ping(&mut self) -> bool {
+        if self.broken {
+            return false;
+        }
+        let req = self.next_req;
+        let Some(next) = req.checked_add(1) else {
+            return false;
+        };
+        self.next_req = next;
+        let mut obj = request_object(&Request::State);
+        obj.insert("req".into(), req.into());
+        if self
+            .send(&Plain::Json(Value::Object(obj)).encode())
+            .is_err()
+        {
+            self.broken = true;
+            let _ = self.stream.shutdown(Shutdown::Both);
+            return false;
+        }
+        true
     }
 }
 
 /// An open, encrypted connection to a box.
 pub struct Connection {
     stream: TcpStream,
-    writer: Mutex<Writer>,
+    writer: Arc<Mutex<Writer>>,
     pending: Arc<Mutex<Pending>>,
     pushes: Receiver<BoxMsg>,
     reader: Option<JoinHandle<()>>,
+    keepalive: Option<JoinHandle<()>>,
+    /// Dropping it stops the keepalive thread.
+    stop: Option<Sender<()>>,
     handshake_hash: [u8; 32],
 }
 
@@ -169,10 +220,24 @@ impl Connection {
     /// `timeout` covers all of it. Fails with [`ClientError::Refused`] when the
     /// box refuses the intro, and with [`ClientError::Handshake`] when the key
     /// does not match.
+    ///
+    /// When no request was sent for 10 s the connection sends `state`, and it
+    /// counts as dead after 30 s without a frame from the box.
     pub fn open(
         addr: SocketAddr,
         creds: &Credentials,
         timeout: Duration,
+    ) -> Result<(Connection, Hello), ClientError> {
+        Self::open_with(addr, creds, timeout, Timing::default())
+    }
+
+    /// [`Connection::open`] with other timings. For tests.
+    #[doc(hidden)]
+    pub fn open_with(
+        addr: SocketAddr,
+        creds: &Credentials,
+        timeout: Duration,
+        timing: Timing,
     ) -> Result<(Connection, Hello), ClientError> {
         let deadline = Instant::now() + timeout;
         let (key_id, psk) = match creds {
@@ -288,7 +353,7 @@ impl Connection {
             }
         };
 
-        stream.set_read_timeout(Some(READ_TIMEOUT))?;
+        stream.set_read_timeout(Some(timing.read_timeout))?;
         stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         let read_half = stream.try_clone()?;
         let write_half = stream.try_clone()?;
@@ -301,19 +366,31 @@ impl Connection {
                 .name("maker-uplink-reader".into())
                 .spawn(move || read_loop(read_half, &noise, &pending, &push_tx))?
         };
+        let writer = Arc::new(Mutex::new(Writer {
+            stream: write_half,
+            noise,
+            nonce: 0,
+            next_req: 1,
+            broken: false,
+            buf: vec![0u8; MAX_MESSAGE],
+            last_sent: Instant::now(),
+        }));
+        let (stop, stopped) = crossbeam_channel::bounded::<()>(0);
+        let keepalive = {
+            let writer = writer.clone();
+            let pending = pending.clone();
+            thread::Builder::new()
+                .name("maker-uplink-keepalive".into())
+                .spawn(move || keepalive_loop(&writer, &pending, &stopped, timing.keepalive))?
+        };
         let conn = Connection {
             stream,
-            writer: Mutex::new(Writer {
-                stream: write_half,
-                noise,
-                nonce: 0,
-                next_req: 1,
-                broken: false,
-                buf: vec![0u8; MAX_MESSAGE],
-            }),
+            writer,
             pending,
             pushes,
             reader: Some(reader),
+            keepalive: Some(keepalive),
+            stop: Some(stop),
             handshake_hash,
         };
         Ok((conn, hello))
@@ -427,7 +504,16 @@ impl Connection {
         }
         match rx.recv_timeout(timeout) {
             Ok(Ok(BoxMsg::Ok { extra, .. })) => Ok(extra),
-            Ok(Ok(BoxMsg::Error { code, message, .. })) => Err(ClientError::Box { code, message }),
+            Ok(Ok(BoxMsg::Error {
+                code,
+                message,
+                holder,
+                ..
+            })) => Err(ClientError::Box {
+                code,
+                message,
+                holder,
+            }),
             Ok(Ok(_)) => Err(ClientError::Protocol(
                 "The answer is not ok or error.".into(),
             )),
@@ -443,7 +529,11 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        drop(self.stop.take());
         let _ = self.stream.shutdown(Shutdown::Both);
+        if let Some(keepalive) = self.keepalive.take() {
+            let _ = keepalive.join();
+        }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -544,6 +634,35 @@ fn read_loop(
     p.dead = true;
     // Dropping the senders wakes every waiter with Disconnected.
     p.waiters.clear();
+}
+
+/// The keepalive thread: sends `state` when no request went out for
+/// `interval`. Ends when the connection closes or dies.
+fn keepalive_loop(
+    writer: &Mutex<Writer>,
+    pending: &Mutex<Pending>,
+    stopped: &Receiver<()>,
+    interval: Duration,
+) {
+    loop {
+        let wait = {
+            let mut w = lock(writer);
+            let idle = w.last_sent.elapsed();
+            if idle >= interval {
+                if lock(pending).dead || !w.ping() {
+                    return;
+                }
+                interval
+            } else {
+                interval - idle
+            }
+        };
+        match stopped.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => {}
+            // Closed.
+            _ => return,
+        }
+    }
 }
 
 fn deliver(pending: &Mutex<Pending>, req: u32, answer: Answer) {
