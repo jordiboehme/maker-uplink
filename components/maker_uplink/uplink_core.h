@@ -39,6 +39,7 @@
 
 #include "uplink_hold.h"
 #include "uplink_messages.h"
+#include "uplink_pairing.h"
 #include "uplink_ports.h"
 #include "uplink_session.h"
 #include "uplink_types.h"
@@ -64,7 +65,8 @@ struct Snapshot {
 
 // Box limits.
 constexpr size_t kMaxConnections = 4;
-constexpr uint64_t kPairingWindowMs = 2 * 60 * 1000;
+// For this long after a wait begins, a short press sends no event for it.
+constexpr uint64_t kButtonDeadTimeMs = 1000;
 
 class Core final : private SessionHost {
  public:
@@ -110,6 +112,8 @@ class Core final : private SessionHost {
   void on_hold(Session &s, const ParsedRequest &p, uint64_t now_ms);
   void on_release(Session &s, const ParsedRequest &p, uint64_t now_ms);
   void on_waiting(Session &s, const ParsedRequest &p, uint64_t now_ms);
+  void on_pair(Session &s, const ParsedRequest &p, uint64_t now_ms);
+  void on_unpair(Session &s, const ParsedRequest &p, uint64_t now_ms);
   void on_upload(Session &s, const ParsedRequest &p, uint64_t now_ms);
   void on_chunk(Session &s, const ParsedRequest &p, uint64_t now_ms);
   void on_run_request(Session &s, const ParsedRequest &p, uint64_t now_ms);
@@ -118,6 +122,19 @@ class Core final : private SessionHost {
   void answer_ok(Session &s, uint32_t req, const OkExtras &extras = {});
   void answer_error(Session &s, uint32_t req, ErrorCode code, std::string_view message);
   void answer_busy(Session &s, uint32_t req, uint64_t now_ms);
+
+  // The button.
+  void short_press(uint64_t now_ms);
+  // True when a pair waited for the press (it is confirmed now).
+  bool confirm_pair();
+  // True when a wait with a wait_id is past its dead time (the event went to
+  // every connection that holds the box).
+  bool button_event(uint64_t now_ms);
+  void wipe_keys();
+  // Closes the window when it ran out. A pair that waited gets pair_failed
+  // with timeout.
+  void expire_pairing(uint64_t now_ms);
+
   // Sends the state to every open connection whose gate lets it through.
   void push_state(uint64_t now_ms);
   StateView state_view() const;
@@ -135,7 +152,7 @@ class Core final : private SessionHost {
   Config config_;
   Driver &driver_;
   Store &store_;
-  [[maybe_unused]] Random &random_;
+  Random &random_;
   [[maybe_unused]] SlotMemory &slots_;
   Persisted persisted_;
   Hold hold_;
@@ -144,7 +161,8 @@ class Core final : private SessionHost {
   BoxState state_ = BoxState::NoMachine;
   std::optional<MachineInfo> machine_;
   std::optional<WaitView> waiting_;
-  std::optional<uint64_t> pairing_until_ms_;
+  uint64_t wait_set_ms_ = 0;  // when the wait was last set or replaced
+  Pairing pairing_;
 };
 
 }  // namespace maker_uplink::core

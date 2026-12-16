@@ -112,6 +112,26 @@ void Session::send_json(std::string_view json) {
   queue_frame(cipher_);
 }
 
+void Session::push(std::string_view json) {
+  if (!open()) return;
+  if (data_frames_left == 0) {
+    send_json(json);
+  } else if (held_.size() < kMaxHeldPushes) {
+    held_.emplace_back(json);
+  }
+}
+
+void Session::flush_held() {
+  if (data_frames_left > 0) return;
+  std::vector<std::string> held = std::move(held_);
+  held_.clear();
+  for (const std::string &json : held) send_json(json);
+}
+
+std::array<uint8_t, 32> Session::handshake_hash() const {
+  return noise_ ? noise_->handshake_hash() : std::array<uint8_t, 32>{};
+}
+
 bool Session::queue(std::span<const uint8_t> bytes) {
   if (bytes.size() > kMaxQueuedOutputBytes - (out_.size() - out_pos_)) {
     close();
@@ -154,6 +174,7 @@ void Session::close() {
   frames_.reset();
   pending_chunk.reset();
   data_frames_left = 0;
+  held_.clear();
   // The buffers stay allocated: the caller may still hold a view of plain_.
   // They go with the session.
   sodium_memzero(plain_.data(), plain_.size());

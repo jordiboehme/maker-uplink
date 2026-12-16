@@ -60,6 +60,7 @@ void Core::on_bytes(ConnId conn, std::span<const uint8_t> bytes, uint64_t now_ms
 void Core::on_disconnect(ConnId conn, uint64_t now_ms) {
   auto it = std::find_if(sessions_.begin(), sessions_.end(), [&](const auto &s) { return s->id() == conn; });
   if (it == sessions_.end()) return;
+  if (pairing_.pending && pairing_.pending->conn == conn) pairing_.pending.reset();
   sessions_.erase(it);
   refresh_presence(now_ms);
 }
@@ -80,7 +81,7 @@ uint8_t Core::admit(Session &s, const IntroResult &intro, std::array<uint8_t, 32
   if (std::find(versions.begin(), versions.end(), kProtocolVersion) == versions.end()) return 1;
   if (admitted_count() >= kMaxConnections) return 4;
   if (is_zero(intro.key_id)) {
-    if (!pairing_until_ms_ || now_ms >= *pairing_until_ms_) return 3;
+    if (!pairing_.window_open(now_ms)) return 3;
     for (const auto &other : sessions_) {
       if (other->admitted() && other->pairing) return 4;
     }
@@ -90,6 +91,7 @@ uint8_t Core::admit(Session &s, const IntroResult &intro, std::array<uint8_t, 32
   }
   for (const StoredKey &k : persisted_.keys) {
     if (k.key_id == intro.key_id) {
+      s.key_id = intro.key_id;
       psk = k.key;
       return 0;
     }
@@ -169,8 +171,8 @@ void Core::received(Session &s, std::span<const uint8_t> plaintext, uint64_t now
 Core::Route Core::route(RequestType type) {
   switch (type) {
     case RequestType::State: return {&Core::on_state, true, true};
-    case RequestType::Pair: return {&Core::on_not_yet, false, true};
-    case RequestType::Unpair: return {&Core::on_not_yet, true, false};
+    case RequestType::Pair: return {&Core::on_pair, false, true};
+    case RequestType::Unpair: return {&Core::on_unpair, true, false};
     case RequestType::Hold: return {&Core::on_hold, true, false};
     case RequestType::Release: return {&Core::on_release, true, false};
     case RequestType::Upload: return {&Core::on_upload, true, false};
@@ -206,7 +208,9 @@ void Core::dispatch(Session &s, const ParsedRequest &p, uint64_t now_ms) {
       (this->*r.handler)(s, p, now_ms);
     }
   }
-  // The answer goes before the pushes it caused.
+  // The answer goes before the pushes it caused, and before pushes that
+  // waited for the end of a chunk.
+  s.flush_held();
   push_state(now_ms);
 }
 
@@ -258,7 +262,7 @@ void Core::on_release(Session &s, const ParsedRequest &p, uint64_t now_ms) {
   answer_ok(s, *p.req);
 }
 
-void Core::on_waiting(Session &s, const ParsedRequest &p, uint64_t) {
+void Core::on_waiting(Session &s, const ParsedRequest &p, uint64_t now_ms) {
   if (!is_holder(s)) {
     answer_error(s, *p.req, ErrorCode::NotHolder, "Only the app that holds the box can say what to do next.");
     return;
@@ -267,8 +271,50 @@ void Core::on_waiting(Session &s, const ParsedRequest &p, uint64_t) {
     waiting_.reset();
   } else {
     waiting_ = WaitView{p.wait_id, p.job, p.step, p.actions};
+    // A new wait starts the button's dead time.
+    wait_set_ms_ = now_ms;
   }
   answer_ok(s, *p.req);
+}
+
+void Core::on_pair(Session &s, const ParsedRequest &p, uint64_t now_ms) {
+  // The order of the checks is the order in protocol.md ("pair").
+  if (p.kem != kKemName) {
+    answer_error(s, *p.req, ErrorCode::Kem, "The box pairs only with ML-KEM-1024. Update the app.");
+    return;
+  }
+  std::vector<uint8_t> ek;
+  if (!read_ek(p.ek, ek)) {
+    answer_error(s, *p.req, ErrorCode::Kem, "The ML-KEM-1024 key is not valid.");
+    return;
+  }
+  expire_pairing(now_ms);
+  if (pairing_.pending) {
+    answer_error(s, *p.req, ErrorCode::State, "A pairing already waits for the button.");
+    return;
+  }
+  answer_ok(s, *p.req);
+  if (persisted_.keys.size() >= Persisted::kMaxKeys) {
+    s.push(encode_pair_failed("full"));
+  } else if (!pairing_.window_open(now_ms)) {
+    s.push(encode_pair_failed("closed"));
+  } else {
+    pairing_.pending = Pairing::Pending{s.id(), p.app_name, std::move(ek)};
+    s.push(encode_pair_wait());
+  }
+}
+
+void Core::on_unpair(Session &s, const ParsedRequest &p, uint64_t now_ms) {
+  auto it = std::find_if(persisted_.keys.begin(), persisted_.keys.end(),
+                         [&](const StoredKey &k) { return k.key_id == s.key_id; });
+  if (it != persisted_.keys.end()) {
+    sodium_memzero(it->key.data(), it->key.size());
+    persisted_.keys.erase(it);
+    save();
+  }
+  // The answer is queued before the close, so it still goes out.
+  answer_ok(s, *p.req);
+  close(s, now_ms);
 }
 
 void Core::on_upload(Session &s, const ParsedRequest &p, uint64_t now_ms) {
@@ -332,7 +378,76 @@ StateView Core::state_view() const {
 // Events -----------------------------------------------------------------------
 
 void Core::on_press(Press press, uint64_t now_ms) {
-  if (press == Press::Long) pairing_until_ms_ = now_ms + kPairingWindowMs;
+  // A press after the window ran out, before the tick that would close it,
+  // must not confirm.
+  expire_pairing(now_ms);
+  switch (press) {
+    case Press::Long: pairing_.open_window(now_ms); break;
+    case Press::Wipe: wipe_keys(); break;
+    case Press::Short: short_press(now_ms); break;
+  }
+  push_state(now_ms);
+}
+
+void Core::short_press(uint64_t now_ms) {
+  // One thing, in this order (protocol.md "Holding").
+  if (confirm_pair()) return;
+  // Task 6: else pause a running or stalled run.
+  (void)button_event(now_ms);
+}
+
+bool Core::confirm_pair() {
+  if (!pairing_.pending) return false;
+  const Pairing::Pending pending = std::move(*pairing_.pending);
+  pairing_.pending.reset();
+  Session *s = find(pending.conn);
+  // A pair whose connection is gone waits for nothing: the press goes on.
+  if (s == nullptr || !s->open()) return false;
+  if (persisted_.keys.size() >= Persisted::kMaxKeys) {
+    s->push(encode_pair_failed("full"));
+    return true;
+  }
+  std::array<uint8_t, 32> h = s->handshake_hash();
+  StoredKey key;
+  std::string paired;
+  const bool made = make_key(h, pending, random_, persisted_.keys, key, paired);
+  sodium_memzero(h.data(), h.size());
+  if (!made) {
+    // Cannot happen with a working Random and a live connection. The app
+    // waits for the timeout.
+    return true;
+  }
+  // Stored before `paired` goes out: the app connects with it at once.
+  persisted_.keys.push_back(key);
+  sodium_memzero(key.key.data(), key.key.size());
+  save();
+  pairing_.close_window();
+  s->push(paired);
+  return true;
+}
+
+bool Core::button_event(uint64_t now_ms) {
+  if (!waiting_ || !waiting_->wait_id) return false;
+  if (now_ms < wait_set_ms_ + kButtonDeadTimeMs) return false;
+  const std::string event = encode_event("button", "continue", *waiting_->wait_id);
+  for (const auto &s : sessions_) {
+    if (s->open() && is_holder(*s)) s->push(event);
+  }
+  return true;
+}
+
+void Core::wipe_keys() {
+  if (persisted_.keys.empty()) return;
+  for (StoredKey &k : persisted_.keys) sodium_memzero(k.key.data(), k.key.size());
+  persisted_.keys.clear();
+  save();
+}
+
+void Core::expire_pairing(uint64_t now_ms) {
+  const std::optional<Pairing::Pending> expired = pairing_.expire(now_ms);
+  if (!expired) return;
+  Session *s = find(expired->conn);
+  if (s != nullptr) s->push(encode_pair_failed("timeout"));
 }
 
 void Core::on_machine_connected(const MachineInfo &machine, uint64_t now_ms) {
@@ -351,7 +466,7 @@ void Core::tick(uint64_t now_ms) {
   for (const auto &s : sessions_) {
     if (!s->closed() && now_ms >= s->last_frame_ms() && now_ms - s->last_frame_ms() >= kIdleCloseMs) s->close();
   }
-  if (pairing_until_ms_ && now_ms >= *pairing_until_ms_) pairing_until_ms_.reset();
+  expire_pairing(now_ms);
   refresh_presence(now_ms);
   push_state(now_ms);
 }
@@ -359,7 +474,7 @@ void Core::tick(uint64_t now_ms) {
 Snapshot Core::snapshot() const {
   Snapshot snap;
   snap.state = state_view();
-  snap.pairing_open = pairing_until_ms_.has_value();
+  snap.pairing_open = pairing_.window_set();
   snap.key_count = persisted_.keys.size();
   snap.connections = admitted_count();
   return snap;

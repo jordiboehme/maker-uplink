@@ -121,6 +121,22 @@ TEST_CASE("random_ephemerals_agree") {
   CHECK_FALSE(box.decrypt(cipher, plain));
 }
 
+TEST_CASE("failure_wipes_the_handshake_hash") {
+  // A dead session's h can never become a pairing key.
+  JsonObject c = first_case();
+  NoiseResponder r;
+  r.set_fixed_ephemeral(key32(c["resp_ephemeral_hex"].as<std::string>()));
+  REQUIRE(r.start(key32(c["psk_hex"].as<std::string>()), hex_decode(c["prologue_hex"].as<std::string>())));
+  REQUIRE(r.read_message(hex_decode(c["msg1_hex"].as<std::string>())));
+  std::vector<uint8_t> msg2;
+  REQUIRE(r.write_message(msg2));
+  REQUIRE(r.split());
+  REQUIRE(r.handshake_hash() != std::array<uint8_t, 32>{});
+  std::vector<uint8_t> out;
+  CHECK_FALSE(r.decrypt(std::vector<uint8_t>(32, 0x55), out));
+  CHECK(r.handshake_hash() == std::array<uint8_t, 32>{});
+}
+
 TEST_CASE("wrong_psk_fails_read") {
   JsonObject c = first_case();
   const std::vector<uint8_t> pro = hex_decode(c["prologue_hex"].as<std::string>());

@@ -42,6 +42,8 @@ void NoiseResponder::fail() {
   recv_ = nullptr;
   sodium_memzero(fixed_ephemeral_.data(), fixed_ephemeral_.size());
   has_fixed_ephemeral_ = false;
+  // A dead session's h can never become a pairing key.
+  sodium_memzero(hash_.data(), hash_.size());
   dead_ = true;
 }
 

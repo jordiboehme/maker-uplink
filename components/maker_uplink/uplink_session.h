@@ -96,6 +96,14 @@ class Session {
   // One JSON message (kind 0x01), encrypted and framed. Only when open. A
   // failure closes the session.
   void send_json(std::string_view json);
+  // A push without a req. While the box reads a chunk's data frames it sends
+  // that app nothing, so the push waits until flush_held(), after the chunk's
+  // answer. At most kMaxHeldPushes wait; more are dropped.
+  void push(std::string_view json);
+  void flush_held();
+  // The handshake hash of this connection. All zero before the handshake,
+  // after a failure and after the close.
+  std::array<uint8_t, 32> handshake_hash() const;
   size_t take_output(uint8_t *out, size_t cap);
   // The close is decided. Output already queued can still be taken; nothing
   // else is read or sent. The Noise state is freed (and wiped) at once.
@@ -103,6 +111,8 @@ class Session {
 
   // The core's data about this connection.
   bool pairing = false;
+  // The key id of a keyed connection (zero on a pairing connection).
+  std::array<uint8_t, 16> key_id{};
   // The holder_id of the hold that worked on this connection, if any.
   std::optional<std::string> held_by;
   // A chunk whose data frames are still being read, and how many are left.
@@ -112,6 +122,7 @@ class Session {
 
  private:
   static constexpr size_t kMaxIntroBytes = 5 + kMaxIntroVersions + 16;
+  static constexpr size_t kMaxHeldPushes = 8;
 
   void accept_intro(const IntroResult &intro, uint64_t now_ms, SessionHost &host);
   void handshake(std::span<const uint8_t> message, uint64_t now_ms, SessionHost &host);
@@ -132,6 +143,7 @@ class Session {
   std::vector<uint8_t> cipher_;          // reused for each message out
   std::vector<uint8_t> out_;
   size_t out_pos_ = 0;
+  std::vector<std::string> held_;  // pushes that wait for the end of a chunk
 };
 
 }  // namespace maker_uplink::core

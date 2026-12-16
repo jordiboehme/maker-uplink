@@ -40,7 +40,7 @@ class NoiseResponder {
   // The box's handshake message (the out vector is replaced).
   bool write_message(std::vector<uint8_t> &out);
   // The handshake hash, taken when the handshake is complete (before the
-  // split). All zero before that.
+  // split). All zero before that, and after any failure.
   std::array<uint8_t, 32> handshake_hash() const { return hash_; }
   bool split();
   // Transport messages. The out vector is replaced. Keep one out vector per

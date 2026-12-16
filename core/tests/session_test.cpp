@@ -248,12 +248,6 @@ TEST_CASE("pairing_connection_refuses_other_requests_with_bad_request") {
   CHECK(app->request(R"({"type":"state"})")["type"] == "ok");
 }
 
-TEST_CASE("pair_on_keyed_connection_gets_bad_request") {
-  TestBox box;
-  TestApp app(box, test_key(1));
-  check_code(app.request(R"({"type":"pair","app_name":"a","kem":"ML-KEM-1024","ek":"AAAA"})"), "bad_request");
-}
-
 TEST_CASE("unknown_type_gets_unknown_type") {
   TestBox box;
   TestApp app(box, test_key(1));

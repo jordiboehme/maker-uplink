@@ -103,6 +103,8 @@ class TestApp {
   // The handshake is done and hello was read.
   bool open() const { return phase_ == Phase::Open && !closed(); }
   JsonDocument hello() const;
+  // The handshake hash of this connection (all zero before the handshake).
+  std::array<uint8_t, 32> handshake_hash() const { return noise_.handshake_hash(); }
 
   // Sends a request and gives its answer. A "req" is added when the JSON
   // has none. The answer is null when none came (for example a close).

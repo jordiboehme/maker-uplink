@@ -44,14 +44,15 @@ add_executable(uplink_core_tests
   tests/harness.cpp
   tests/session_test.cpp
   tests/hold_test.cpp
-  tests/hostile_test.cpp)
+  tests/hostile_test.cpp
+  tests/pairing_test.cpp)
 target_link_libraries(uplink_core_tests PRIVATE uplink_core uplink_doctest uplink_miniz_deflate)
 target_compile_options(uplink_core_tests PRIVATE -Wall -Wextra -Werror)
 target_compile_definitions(uplink_core_tests PRIVATE
   UPLINK_REPO_ROOT="${UPLINK_REPO_ROOT}"
   UPLINK_COMPONENT_DIR="${UPLINK_COMPONENT_DIR}")
 # The suites below have their own entries, so `ctest -R` can pick them.
-set(UPLINK_SUITES session hold hostile)
+set(UPLINK_SUITES session hold hostile pairing)
 list(JOIN UPLINK_SUITES "," UPLINK_SUITES_CSV)
 add_test(NAME uplink_core_tests COMMAND uplink_core_tests --test-suite-exclude=${UPLINK_SUITES_CSV})
 foreach(suite ${UPLINK_SUITES})

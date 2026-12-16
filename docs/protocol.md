@@ -173,7 +173,7 @@ The key itself never travels.
 ### App requests
 
 - **`state`**: answer ok with `state`.
-- **`pair`** `{"app_name","kem":"ML-KEM-1024","ek":<base64 of the app's fresh ML-KEM encapsulation key>}`. Only on a pairing connection. Answer ok, then the pairing pushes. A missing or unknown `kem`, or an `ek` that fails the FIPS 203 encapsulation key check, gets `kem`. There is no pairing without ML-KEM. A second `pair` while one waits for the press gets `state`. `pair` on a keyed connection gets `bad_request`. The pairing window is 2 minutes from the long press. The window closes after a pairing worked. The box keeps up to 8 keys. A 9th pairing gets `pair_failed` with `full` at once.
+- **`pair`** `{"app_name","kem":"ML-KEM-1024","ek":<base64 of the app's fresh ML-KEM encapsulation key>}`. Only on a pairing connection. Answer ok, then the pairing pushes. A missing or unknown `kem`, or an `ek` that fails the FIPS 203 encapsulation key check, gets `kem`. There is no pairing without ML-KEM. A second `pair` while one waits for the press gets `state`. `pair` on a keyed connection gets `bad_request`. A missing `app_name`, or a field of the wrong type, gets `bad_request` first. Then the box checks in this order: `kem`, then `ek` (both get `kem`), then a pair that waits (`state`). Then it answers ok and sends one push: `pair_failed` with `full` when it has 8 keys, else `pair_failed` with `closed` when the window is closed, else `pair_wait`. The pairing window is 2 minutes from the long press. The window closes after a pairing worked. When the window closes while a pair waits, that app gets `pair_failed` with `timeout`. When the pairing connection closes, its pair no longer waits. The box keeps up to 8 keys. A 9th pairing gets `pair_failed` with `full` at once.
 - On a pairing connection every request except `state` and `pair` gets `bad_request`. A type that the box does not know gets `unknown_type` on every connection.
 - **`unpair`**: answer ok. The box deletes the key of this connection and closes it.
 - **`hold`** `{"job_id","job_name","holder_id","holder_name","take_over":bool}`: answer ok, or `busy`. `holder_id` is random per running app (per process). The same `holder_id` may hold again after a reconnect. `holder_id` must not be empty; an empty one gets `bad_request`. `take_over` is optional and false when it is missing. With `true` the app takes the box from another holder; see Holding for when the box allows that.
@@ -267,7 +267,7 @@ The last chunk must end with `H` and ETX for the driver `silhouette-gpgl` (see T
 
 ## Pairing
 
-The person opens the pairing window with a long press (5 s) on the box. It stays open for 2 minutes. The box keeps up to 8 keys. A short press on the box confirms the pairing.
+The person opens the pairing window with a long press (5 s) on the box. It stays open for 2 minutes. The box keeps up to 8 keys. A short press on the box confirms the pairing. A 15 s press removes every key. Connections that are open stay open until they close.
 
 An app that pairs connects with key id zero and the pairing PSK, sends `pair`, and waits.
 
