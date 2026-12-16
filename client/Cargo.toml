@@ -30,3 +30,7 @@ required-features = ["fake-box"]
 [[test]]
 name = "fake_box"
 required-features = ["fake-box"]
+
+[[test]]
+name = "run"
+required-features = ["fake-box"]
