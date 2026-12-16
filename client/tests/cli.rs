@@ -50,6 +50,11 @@ fn cli_pair_and_send_against_fake_box() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Press the button on the box now."),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let key_file = dir.join("key.json");
     std::fs::write(&key_file, &out.stdout).unwrap();
     let key = key_file.to_str().unwrap();

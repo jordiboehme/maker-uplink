@@ -11,7 +11,7 @@ use maker_uplink_client::discover::browse;
 use maker_uplink_client::fake_box::{FakeBox, FakeBoxConfig};
 use maker_uplink_client::messages::{Request, State, StateMsg};
 use maker_uplink_client::{
-    ClientError, Connection, Credentials, PairedKey, Progress, RunSender, RunSpec, pair,
+    ClientError, Connection, Credentials, PairedKey, Progress, RunSender, RunSpec, pair_with,
 };
 
 const PORT: u16 = 6060;
@@ -192,11 +192,14 @@ fn list() -> Result<(), String> {
 }
 
 fn pair_cmd(addr: &SocketAddr) -> Result<(), String> {
-    eprintln!("Hold the button on the box for 5 seconds to open pairing. Then press it once.");
+    eprintln!("Open pairing first: hold the button on the box for 5 seconds.");
     eprintln!(
         "The key goes to stdout and is a secret. Save it with: umask 077; uplink pair <addr> > key.json"
     );
-    let key = pair(*addr, APP_NAME, Duration::from_secs(120)).map_err(fail)?;
+    let key = pair_with(*addr, APP_NAME, Duration::from_secs(120), &mut || {
+        eprintln!("Press the button on the box now.");
+    })
+    .map_err(fail)?;
     let json = serde_json::to_string_pretty(&key).map_err(|e| e.to_string())?;
     println!("{json}");
     eprintln!(

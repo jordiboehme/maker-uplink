@@ -16,11 +16,28 @@ use crate::error::ClientError;
 use crate::kem::{self, KEM_NAME};
 use crate::messages::{BoxMsg, Paired, Request};
 
+/// Pair with the box at `addr`. The same as [`pair_with`] with no callback.
+pub fn pair(addr: SocketAddr, app_name: &str, timeout: Duration) -> Result<PairedKey, ClientError> {
+    pair_with(addr, app_name, timeout, &mut || {})
+}
+
 /// Pair with the box at `addr`.
 ///
-/// Waits up to `timeout` for the person to press the button on the box. The
-/// key is returned only after a connection with it worked.
-pub fn pair(addr: SocketAddr, app_name: &str, timeout: Duration) -> Result<PairedKey, ClientError> {
+/// Waits up to `timeout` for the person to press the button on the box.
+/// `on_wait` is called when the box sends `pair_wait`: now is the time to
+/// tell the person to press the button.
+///
+/// The key is returned only after a connection with it worked. When that
+/// check connection fails, the box may have stored the key anyway. The app
+/// cannot send `unpair` for it, because no connection with that key works.
+/// The key then stays on the box and uses one of its 8 places until the
+/// person wipes the keys on the box (a 15 s press).
+pub fn pair_with(
+    addr: SocketAddr,
+    app_name: &str,
+    timeout: Duration,
+    on_wait: &mut dyn FnMut(),
+) -> Result<PairedKey, ClientError> {
     let deadline = Instant::now() + timeout;
     let (conn, hello) = Connection::open(addr, &Credentials::Pairing, timeout)?;
     if !hello.kems.iter().any(|k| k == KEM_NAME) {
@@ -43,7 +60,7 @@ pub fn pair(addr: SocketAddr, app_name: &str, timeout: Duration) -> Result<Paire
         },
         remaining(deadline)?,
     )?;
-    let paired = wait_for_paired(&conn, deadline)?;
+    let paired = wait_for_paired(&conn, deadline, on_wait)?;
     if paired.key_id == [0; 16] {
         return Err(ClientError::Protocol(
             "The box sent an empty key id.".into(),
@@ -76,13 +93,18 @@ pub fn pair(addr: SocketAddr, app_name: &str, timeout: Duration) -> Result<Paire
     }
 }
 
-fn wait_for_paired(conn: &Connection, deadline: Instant) -> Result<Paired, ClientError> {
+fn wait_for_paired(
+    conn: &Connection,
+    deadline: Instant,
+    on_wait: &mut dyn FnMut(),
+) -> Result<Paired, ClientError> {
     // The connection sends its own keepalive while the person walks to the box.
     loop {
         match conn.pushes().recv_timeout(remaining(deadline)?) {
             Ok(BoxMsg::Paired(p)) => return Ok(p),
             Ok(BoxMsg::PairFailed { reason }) => return Err(ClientError::PairFailed(reason)),
-            // pair_wait, state and anything else: keep waiting.
+            Ok(BoxMsg::PairWait) => on_wait(),
+            // state and anything else: keep waiting.
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => return Err(ClientError::Timeout),
             Err(RecvTimeoutError::Disconnected) => return Err(ClientError::Disconnected),

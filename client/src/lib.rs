@@ -19,5 +19,5 @@ pub mod wire;
 
 pub use conn::{Connection, Credentials, PairedKey};
 pub use error::ClientError;
-pub use pairing::pair;
+pub use pairing::{pair, pair_with};
 pub use run::{Progress, RunSender, RunSpec};

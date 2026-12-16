@@ -10,7 +10,7 @@ use maker_uplink_client::fake_box::{FakeBox, FakeBoxConfig};
 use maker_uplink_client::kem;
 use maker_uplink_client::messages::{BoxMsg, ErrorCode, PairFailReason, Request, State};
 use maker_uplink_client::wire::IntroStatus;
-use maker_uplink_client::{ClientError, Connection, Credentials, PairedKey, pair};
+use maker_uplink_client::{ClientError, Connection, Credentials, PairedKey, pair, pair_with};
 use serde_json::{Map, Value, json};
 
 const T: Duration = Duration::from_secs(20);
@@ -1606,4 +1606,20 @@ fn failed_check_while_paused_fails_after_resume() {
     assert!(fb.wait_state(State::Failed, T));
     assert_eq!(fb.state().reason.as_deref(), Some("chunk_check"));
     assert_eq!(fb.received(), run[..p.chunks[1].raw.end]);
+}
+
+#[test]
+fn pair_with_tells_when_to_press() {
+    let fb = FakeBox::start(config()).unwrap();
+    fb.open_pairing();
+    let addr = fb.addr();
+    let mut waits = 0;
+    // The callback is the person: it presses when told to.
+    let key = pair_with(addr, "Callback app", T, &mut || {
+        waits += 1;
+        fb.press();
+    })
+    .unwrap();
+    assert_eq!(waits, 1);
+    assert!(fb.keys().iter().any(|k| k.key_id == key.key_id));
 }
