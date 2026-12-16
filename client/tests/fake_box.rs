@@ -215,7 +215,7 @@ fn start_twice_has_no_second_effect() {
 #[test]
 fn loaded_run_times_out() {
     let fb = FakeBox::start(FakeBoxConfig {
-        load_timeout: Duration::from_millis(200),
+        load_timeout: Duration::from_secs(1),
         ..config()
     })
     .unwrap();
@@ -312,7 +312,7 @@ fn bad_chunk_hash_fails_the_run() {
         ErrorCode::ChunkCheck
     );
     let state = fb.state();
-    assert_eq!(state.state, State::Failed);
+    assert_eq!(state.state, State::Idle);
     assert_eq!(state.reason.as_deref(), Some("chunk_check"));
     assert!(fb.received().is_empty());
 }
@@ -331,7 +331,7 @@ fn whole_run_hash_is_checked_at_the_last_chunk() {
         code(conn.send_chunk("r1", &p.chunks[1], T).unwrap_err()),
         ErrorCode::RunCheck
     );
-    assert_eq!(fb.state().state, State::Failed);
+    assert_eq!(fb.state().state, State::Idle);
     assert_eq!(fb.state().reason.as_deref(), Some("run_check"));
 }
 
@@ -952,12 +952,18 @@ fn reset_without_replug_is_refused() {
     let conn = open(&fb);
     let run = gpgl_run(20);
     let p = prepare(&run, run.len() / 2 + 20);
-    hold(&conn, "h1", "Desk").unwrap();
-    upload(&conn, "r1", &p).unwrap();
-    let mut bad = p.chunks[0].clone();
-    bad.sha256[0] ^= 0x01;
-    conn.send_chunk("r1", &bad, T).unwrap_err();
-    assert_eq!(fb.state().state, State::Failed);
+    // A started run that was stopped. Reset needs a replug first.
+    fb.set_speed(0);
+    load(&conn, "r1", &p);
+    run_req(&conn, start("r1")).unwrap();
+    run_req(
+        &conn,
+        Request::Stop {
+            run_id: "r1".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(fb.state().state, State::Stopped);
     match run_req(&conn, reset_done("r1")).unwrap_err() {
         ClientError::Box {
             code: ErrorCode::State,
@@ -976,7 +982,7 @@ fn reset_without_replug_is_refused() {
         ErrorCode::State
     );
     fb.plug_machine(true);
-    assert_eq!(fb.state().state, State::Failed);
+    assert_eq!(fb.state().state, State::Stopped);
     // Another run id is not this run.
     assert_eq!(
         code(run_req(&conn, reset_done("r9")).unwrap_err()),
@@ -1024,4 +1030,285 @@ fn plotter_ready_finishes_a_sent_run() {
     assert!(fb.wait_state(State::Sent, T));
     fb.set_plotter_ready(true);
     assert!(fb.wait_state(State::Done, T));
+}
+
+/// Wait until the plotter took at least `n` bytes.
+fn wait_received(fb: &FakeBox, n: usize) {
+    let deadline = Instant::now() + T;
+    while fb.received().len() < n {
+        assert!(Instant::now() < deadline, "the plotter took no {n} bytes");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn reconnect_needs_hold_again_for_start_but_not_for_chunks() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(50);
+    let p = prepare(&run, run.len() / 5 + 10);
+    hold(&conn, "h1", "Desk").unwrap();
+    upload(&conn, "r1", &p).unwrap();
+    conn.send_chunk("r1", &p.chunks[0], T).unwrap();
+    fb.drop_connections();
+
+    let again = open(&fb);
+    // The hold lasts across the disconnect: another holder is busy.
+    assert_eq!(
+        code(hold(&open_other(&fb), "h2", "Laptop").unwrap_err()),
+        ErrorCode::Busy
+    );
+    // Chunks and state need no hold.
+    again.request(Request::State, T).unwrap();
+    assert!(!again.send_chunk("r1", &p.chunks[1], T).unwrap());
+    assert_eq!(fb.state().state, State::Loaded);
+    // Start, waiting and upload need the hold on this connection.
+    assert_eq!(
+        code(run_req(&again, start("r1")).unwrap_err()),
+        ErrorCode::State
+    );
+    let wait = Request::Waiting {
+        wait_id: Some("w-1".into()),
+        job: "Cards".into(),
+        step: "Load the mat".into(),
+        actions: vec!["continue".into()],
+    };
+    assert_eq!(
+        code(run_req(&again, wait.clone()).unwrap_err()),
+        ErrorCode::NotHolder
+    );
+    assert_eq!(code(upload(&again, "r2", &p).unwrap_err()), ErrorCode::Busy);
+    // The same holder_id takes it again.
+    hold(&again, "h1", "Desk").unwrap();
+    run_req(&again, wait).unwrap();
+    fb.set_speed(0);
+    run_req(&again, start("r1")).unwrap();
+    assert_eq!(fb.state().state, State::Running);
+}
+
+#[test]
+fn failed_check_while_loading_goes_to_idle() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    hold(&conn, "h1", "Desk").unwrap();
+    upload(&conn, "r1", &p).unwrap();
+    let mut bad = p.chunks[0].clone();
+    bad.sha256[0] ^= 0x01;
+    assert_eq!(
+        code(conn.send_chunk("r1", &bad, T).unwrap_err()),
+        ErrorCode::ChunkCheck
+    );
+    let state = fb.state();
+    assert_eq!(state.state, State::Idle);
+    assert_eq!(state.reason.as_deref(), Some("chunk_check"));
+    assert_eq!(state.chunk_next, None);
+    // No replug and no reset_done: a new upload works at once.
+    upload(&conn, "r2", &p).unwrap();
+
+    // A whole-run hash that does not match, at the last chunk of a loading run.
+    let mut wrong = p.clone();
+    wrong.sha256[0] ^= 0x01;
+    upload(&conn, "r3", &wrong).unwrap();
+    conn.send_chunk("r3", &wrong.chunks[0], T).unwrap();
+    assert_eq!(
+        code(conn.send_chunk("r3", &wrong.chunks[1], T).unwrap_err()),
+        ErrorCode::RunCheck
+    );
+    assert_eq!(fb.state().state, State::Idle);
+    assert_eq!(fb.state().reason.as_deref(), Some("run_check"));
+    assert!(fb.received().is_empty());
+}
+
+#[test]
+fn power_cycle_while_loading_is_idle() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    load(&conn, "r1", &p);
+    fb.power_cycle();
+    let state = fb.state();
+    assert_eq!(state.state, State::Idle);
+    assert_eq!(state.reason.as_deref(), Some("interrupted"));
+}
+
+#[test]
+fn reset_done_after_a_timeout_is_refused() {
+    let fb = FakeBox::start(FakeBoxConfig {
+        load_timeout: Duration::from_millis(100),
+        ..config()
+    })
+    .unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    load(&conn, "r1", &p);
+    assert!(fb.wait_state(State::Idle, T));
+    assert_eq!(
+        code(run_req(&conn, reset_done("r1")).unwrap_err()),
+        ErrorCode::State
+    );
+}
+
+#[test]
+fn progress_pushes_are_rate_limited() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(250);
+    let p = prepare(&run, run.len() / 2 + 20);
+    // About 1.5 s of plotting.
+    fb.set_speed(run.len() as u64 * 2 / 3);
+    load(&conn, "r1", &p);
+    let begin = Instant::now();
+    run_req(&conn, start("r1")).unwrap();
+    let mut progress = 0;
+    let deadline = Instant::now() + T;
+    loop {
+        match conn.pushes().recv_deadline(deadline) {
+            Ok(BoxMsg::State(s)) if s.state == State::Running => progress += 1,
+            Ok(BoxMsg::State(s)) if s.state == State::Done => break,
+            Ok(_) => {}
+            Err(e) => panic!("no done: {e}"),
+        }
+    }
+    let secs = begin.elapsed().as_secs_f64();
+    // At most 4 a second (plus the push for the change to running), and some.
+    let most = (secs * 4.0).ceil() as usize + 2;
+    assert!(
+        progress >= 3 && progress <= most,
+        "{progress} pushes in {secs:.2} s"
+    );
+    assert_eq!(fb.received(), run);
+}
+
+#[test]
+fn failed_check_mid_stream_sends_nothing_more() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(50);
+    let p = prepare(&run, run.len() / 5 + 10);
+    let first = p.chunks[0].raw.len() as u64;
+    // Slot 0 takes about half a second, then the box wants chunk 2.
+    fb.set_speed(first * 2);
+    load(&conn, "r1", &p);
+    run_req(&conn, start("r1")).unwrap();
+    let deadline = Instant::now() + T;
+    loop {
+        match conn.pushes().recv_deadline(deadline) {
+            Ok(BoxMsg::Want { index: 2, .. }) => break,
+            Ok(_) => {}
+            Err(e) => panic!("no want: {e}"),
+        }
+    }
+    let mut bad = p.chunks[2].clone();
+    bad.sha256[0] ^= 0x01;
+    assert_eq!(
+        code(conn.send_chunk("r1", &bad, T).unwrap_err()),
+        ErrorCode::ChunkCheck
+    );
+    let state = fb.state();
+    assert_eq!(state.state, State::Failed);
+    assert_eq!(state.reason.as_deref(), Some("chunk_check"));
+    let at_fail = fb.received();
+    assert!(at_fail.len() <= p.chunks[1].raw.end, "{}", at_fail.len());
+    fb.set_speed(u64::MAX);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(fb.received(), at_fail);
+    assert_eq!(at_fail, run[..at_fail.len()]);
+}
+
+#[test]
+fn stop_mid_run_sends_nothing_more() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(50);
+    let p = prepare(&run, run.len() / 2 + 20);
+    fb.set_speed(run.len() as u64);
+    load(&conn, "r1", &p);
+    run_req(&conn, start("r1")).unwrap();
+    wait_received(&fb, 20);
+    run_req(
+        &conn,
+        Request::Stop {
+            run_id: "r1".into(),
+        },
+    )
+    .unwrap();
+    let at_stop = fb.received();
+    fb.set_speed(u64::MAX);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(fb.received(), at_stop);
+    assert!(at_stop.len() < run.len());
+    assert_eq!(at_stop, run[..at_stop.len()]);
+    assert!(!at_stop.ends_with(b"H\x03"));
+    assert_eq!(fb.state().state, State::Stopped);
+}
+
+#[test]
+fn pause_from_stalled() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(50);
+    let p = prepare(&run, run.len() / 5 + 10);
+    load(&conn, "r1", &p);
+    run_req(&conn, start("r1")).unwrap();
+    assert!(fb.wait_state(State::Stalled, T));
+    let pause = Request::Pause {
+        run_id: "r1".into(),
+    };
+    run_req(&conn, pause.clone()).unwrap();
+    assert_eq!(fb.state().state, State::Paused);
+    run_req(&conn, pause).unwrap();
+    // A chunk that arrives while paused keeps the run paused.
+    conn.send_chunk("r1", &p.chunks[2], T).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(fb.state().state, State::Paused);
+    assert_eq!(fb.received(), run[..p.chunks[1].raw.end]);
+    run_req(
+        &conn,
+        Request::Resume {
+            run_id: "r1".into(),
+        },
+    )
+    .unwrap();
+    for c in &p.chunks[3..] {
+        let deadline = Instant::now() + T;
+        loop {
+            match conn.pushes().recv_deadline(deadline) {
+                Ok(BoxMsg::Want { index, .. }) if index == c.index => break,
+                Ok(_) => {}
+                Err(e) => panic!("no want for chunk {}: {e}", c.index),
+            }
+        }
+        conn.send_chunk("r1", c, T).unwrap();
+    }
+    assert!(fb.wait_state(State::Done, T));
+    assert_eq!(fb.received(), run);
+}
+
+#[test]
+fn stop_on_loaded_goes_to_idle() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    load(&conn, "r1", &p);
+    run_req(
+        &conn,
+        Request::Stop {
+            run_id: "r1".into(),
+        },
+    )
+    .unwrap();
+    let state = fb.state();
+    assert_eq!(state.state, State::Idle);
+    assert_eq!(state.reason.as_deref(), Some("stopped"));
+    assert_eq!(state.chunk_next, None);
+    assert_eq!(
+        code(run_req(&conn, start("r1")).unwrap_err()),
+        ErrorCode::State
+    );
+    assert!(fb.received().is_empty());
 }

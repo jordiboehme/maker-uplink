@@ -121,7 +121,7 @@ Vectors for every message below, in both directions: `docs/vectors/messages.json
  "state":<state object>}
 ```
 
-**`state`** is sent on every change. It is also the `state` field of the answer to the request `state`.
+**`state`** is sent on every change, to every connection, the pairing connection included. It is also the `state` field of the answer to the request `state`. A change of `bytes_sent` alone is pushed at most 4 times a second per connection. Every other change is pushed at once and carries the newest `bytes_sent`.
 
 ```
 {"type":"state","state":"no_machine"|"idle"|"loaded"|"running"|"stalled"|"paused"|"sent"|"done"|"failed"|"stopped",
@@ -135,7 +135,7 @@ Vectors for every message below, in both directions: `docs/vectors/messages.json
 
 `bytes_sent` counts run bytes that the plotter accepted. `chunk_next` is the chunk the box wants next. It is null when the box has all chunks or is not loading. `<wait>` has the same fields as the request `waiting`.
 
-**`want`**: `{"type":"want","run_id","index"}`. Sent when a slot is free and chunks are missing. The box asks for one chunk at a time: `index` is always `chunk_next`. It never asks twice for the same index. The next `want` comes after that chunk arrived. `want` goes to every connection, not only to the holder. So after a reconnect the app needs no new `hold`: it sends `chunk_next` from `state`, and the box then asks for the next one.
+**`want`**: `{"type":"want","run_id","index"}`. Sent when a slot is free and chunks are missing. The box asks for one chunk at a time: `index` is always `chunk_next`. It never asks twice for the same index. The next `want` comes after that chunk arrived. `want` goes to every connection, the pairing connection included, not only to the holder. Sending chunks needs no hold. So after a reconnect the app sends `chunk_next` from `state` without a new `hold`, and the box then asks for the next one. To start, resume, set `waiting`, upload or get events on the new connection, the app sends `hold` again (see Holding).
 
 **`event`**: `{"type":"event","source":"button"|"home_assistant","action":"continue","wait_id":str}`. Sent only to the holder.
 
@@ -150,16 +150,17 @@ The key itself never travels.
 ### App requests
 
 - **`state`**: answer ok with `state`.
-- **`pair`** `{"app_name","kem":"ML-KEM-1024","ek":<base64 of the app's fresh ML-KEM encapsulation key>}`. Only on a pairing connection. Answer ok, then the pairing pushes. A missing or unknown `kem`, or an `ek` that fails the FIPS 203 encapsulation key check, gets `kem`. There is no pairing without ML-KEM. The pairing window is 2 minutes from the long press. The window closes after a pairing worked. The box keeps up to 8 keys. A 9th pairing gets `pair_failed` with `full` at once.
+- **`pair`** `{"app_name","kem":"ML-KEM-1024","ek":<base64 of the app's fresh ML-KEM encapsulation key>}`. Only on a pairing connection. Answer ok, then the pairing pushes. A missing or unknown `kem`, or an `ek` that fails the FIPS 203 encapsulation key check, gets `kem`. There is no pairing without ML-KEM. A second `pair` while one waits for the press gets `state`. `pair` on a keyed connection gets `bad_request`. The pairing window is 2 minutes from the long press. The window closes after a pairing worked. The box keeps up to 8 keys. A 9th pairing gets `pair_failed` with `full` at once.
+- On a pairing connection every request except `state` and `pair` gets `bad_request`.
 - **`unpair`**: answer ok. The box deletes the key of this connection and closes it.
 - **`hold`** `{"job_id","job_name","holder_id","holder_name"}`: answer ok, or `busy` with a `holder` field. `holder_id` is random per running app (per process). The same `holder_id` may hold again after a reconnect.
 - **`release`** `{"job_id","holder_id"}`: answer ok, or `not_holder`.
-- **`upload`** `{"run_id","name","kind":"stream","size","sha256","chunks"}`: answer ok. Needs the hold and the state `idle` or `done`. When another app holds the box, the answer is `busy` with `holder`. When nobody holds it, the answer is `not_holder`. A `kind` other than `stream` gets `kind`. `size` and `sha256` are of the whole raw run.
-- **`chunk`** `{"run_id","index","size","packed_size","sha256"}`, followed by `ceil(packed_size / 65518)` data frames (kind `0x02`) that together hold the packed bytes. The box answers after it checked the chunk: ok, or `chunk_check` (the run is then `failed`). An index that is already stored or sent gets ok with `"duplicate":true`, and the data is discarded. An index that is not `chunk_next` gets `state`. A chunk that comes while both slots are full gets `state`; the app waits for `want`.
-- **`start`**, **`pause`**, **`resume`**, **`stop`**, each with `{"run_id"}`: answer ok. Repeating one on the same run has no second effect and still answers ok. `start` needs the state `loaded`. A run id can be started once. Only the holder may start and resume; any other app gets `state`. Any app may pause and stop. `pause` works in `running` and `stalled`. `stop` on a loaded run that was not started drops it: the state is `idle` with the reason `stopped`.
-- **`reset_done`** `{"run_id"}`: the person reset the plotter with its own button. Allowed in `failed` or `stopped`, and only after the box saw the plotter disconnect and connect again since the run ended. Then the state is `idle`. Otherwise the answer is `state`. Any connection may send it, no hold needed. A repeat answers ok and has no second effect.
+- **`upload`** `{"run_id","name","kind":"stream","size","sha256","chunks"}`: answer ok. Needs the hold and the state `idle` or `done`. When another app holds the box, the answer is `busy` with `holder`. When nobody holds it, the answer is `not_holder`. A `kind` other than `stream` gets `kind`. `size` and `sha256` are of the whole raw run. A run id that was started before gets `state`; each run needs a new id. In `done` an upload starts loading again.
+- **`chunk`** `{"run_id","index","size","packed_size","sha256"}`, followed by `ceil(packed_size / 65518)` data frames (kind `0x02`) that together hold the packed bytes. The box answers after it checked the chunk: ok, or `chunk_check`. When the check fails before the start, the run is dropped and the state is `idle` with the reason `chunk_check`. When it fails after the start, the run is `failed` with that reason. An index that is already stored or sent gets ok with `"duplicate":true`, and the data is discarded. An index that is not `chunk_next` gets `state`. A chunk that comes while both slots are full gets `state`; the app waits for `want`.
+- **`start`**, **`pause`**, **`resume`**, **`stop`**, each with `{"run_id"}`: answer ok. Repeating one on the same run has no second effect and still answers ok. `start` needs the state `loaded`. A run id can be started once. Only the holder may start and resume; any other app gets `state`. Any app may pause and stop. `pause` works in `running` and `stalled`. `stop` on a loaded run that was not started drops it: the state is `idle` with the reason `stopped`. When the box has no run, these get `state`. A `run_id` that is not the box's run gets `unknown_run`. The same holds for `reset_done` and `machine_stopped`.
+- **`reset_done`** `{"run_id"}`: the person reset the plotter with its own button. Allowed in `failed` or `stopped`, and only after the box saw the plotter disconnect and connect again since the run ended. Then the state is `idle`. Otherwise the answer is `state`. Any connection may send it, no hold needed. A repeat of a reset that worked answers ok and has no second effect, until the next upload. In any other `idle` the answer is `state`.
 - **`machine_stopped`** `{"run_id"}`: the person says the plotter stopped moving. In `sent` the state becomes `done`. Elsewhere the answer is `state`. Any connection may send it, no hold needed. A repeat answers ok and has no second effect.
-- **`waiting`** `{"wait_id":str|null,"job","step","actions":[str]}`: sets or clears what the person should do next. Holder only.
+- **`waiting`** `{"wait_id":str|null,"job","step","actions":[str]}`: sets or clears what the person should do next. Holder only: any other connection gets `not_holder`.
 - **`update`** `{"action":"check"|"install"}`: answer ok with `{"available":str|null}`. `install` during `loaded`, `running`, `stalled`, `paused` or `sent` gets `update`.
 
 ## States
@@ -168,12 +169,17 @@ The state names are `no_machine` (nothing plugged in), `idle`, `loaded`, `runnin
 
 | From | Event | To |
 |---|---|---|
-| idle, done | first chunks (all, or two for a streamed run) arrived and checked | loaded |
-| loaded | start from the app that loaded it | running |
+| idle, done | `upload` by the holder | idle, loading the new run |
+| idle | first chunks (all, or two for a streamed run) arrived and checked | loaded |
+| idle, loaded | a chunk or the whole run fails its check before the start | idle with the reason `chunk_check` or `run_check`: the run is dropped, nothing was sent, no reset is needed |
+| loaded | `start` by the holder | running |
+| loaded | `stop` | idle with the reason `stopped`: the run is dropped |
 | running, stalled | pause | paused, at the next safe point. The plotter holds back one command and may have more in its buffer |
-| paused | resume from the app | running |
+| paused | `resume` by the holder | running |
 | running, stalled, paused, sent | stop | stopped: nothing more is sent, not even `H` |
-| running, sent | write error, plotter unplugged | failed: nothing more is sent |
+| running, stalled, paused, sent | write error, or plotter unplugged (reason `unplugged`) | failed: nothing more is sent |
+| idle, loaded, done | plotter unplugged | no_machine. A loaded or loading run is dropped, with the reason `unplugged` |
+| no_machine | plotter plugged in | idle |
 | running | next chunk not there at a chunk boundary | stalled |
 | stalled | the chunk arrived and was checked | running |
 | running, stalled | a chunk or the whole run fails its check | failed: nothing more is sent |
@@ -184,7 +190,7 @@ The state names are `no_machine` (nothing plugged in), `idle`, `loaded`, `runnin
 Also:
 
 - A loaded run that is not started within 60 s goes back to `idle` with the reason `not started`.
-- The box keeps the active run id and the last result in flash. After a power loss in a run it comes back as `failed` with the reason `interrupted`. It never goes on by itself. `failed` and `stopped` survive a restart.
+- The box keeps the active run id and the last result in flash. After a power loss in a started run it comes back as `failed` with the reason `interrupted`. A run that was not started yet (loading or loaded) comes back as `idle` with the reason `interrupted`; it is dropped. It never goes on by itself. `failed` and `stopped` survive a restart.
 - A started run that is not streamed needs no network. When the app comes back it sends `state` and gets the state or the result. The result is kept until the next upload.
 
 ## Chunks
@@ -246,6 +252,8 @@ Vector: `docs/vectors/pairing.json`. It has fixed seeds, so every implementation
 ## Holding
 
 A job holds the box from its first run to its last. Other paired apps see `busy` with the job's name. They may pause and stop, but not start or resume. The holder sends `release` at the end of the job.
+
+The hold belongs to the `holder_id`, not to a connection. It lasts across a disconnect until `release`. A new connection sends `hold` again with the same `holder_id`; the box accepts it while the hold is still that `holder_id`'s. Until then, on that connection, `start` and `resume` get `state`, `upload` gets `busy`, `waiting` gets `not_holder`, and events do not come. `chunk`, `state`, `pause`, `stop`, `reset_done` and `machine_stopped` need no hold.
 
 A short press on the box does one thing, in this order: it confirms a pairing that waits for it; else it pauses a running or stalled run; else it sends `event` to the holder when a wait with a `wait_id` is set. Otherwise it does nothing.
 

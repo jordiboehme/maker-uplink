@@ -36,6 +36,9 @@ pub(crate) const MAX_KEYS: usize = 8;
 /// Chunk slots.
 const SLOTS: usize = 2;
 const NANOS_PER_SEC: u128 = 1_000_000_000;
+/// A state push that only changes `bytes_sent` goes out at most this often
+/// (4 times a second).
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 /// What the network layer must do.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,6 +122,11 @@ pub(crate) struct Machine {
     replugged_since_end: bool,
     /// The test plotter says it is ready after the last command.
     plotter_ready: bool,
+    /// The run id of the last `reset_done` that worked, until the next
+    /// upload. A repeat of it answers ok.
+    reset_for: Option<String>,
+    /// When the last state push went out that only changed `bytes_sent`.
+    last_progress_push: Option<Instant>,
     state: State,
     reason: Option<String>,
     run: Option<Run>,
@@ -211,6 +219,8 @@ impl Machine {
             unplugged_since_end: false,
             replugged_since_end: false,
             plotter_ready: true,
+            reset_for: None,
+            last_progress_push: None,
             state: State::Idle,
             reason: None,
             run: None,
@@ -373,6 +383,7 @@ impl Machine {
                 State::Idle | State::Loaded | State::Done => {
                     if self.run.as_ref().is_some_and(|r| r.active) {
                         self.drop_run();
+                        self.reason = Some("unplugged".into());
                     }
                     self.set_state(State::NoMachine, &mut out);
                 }
@@ -740,6 +751,7 @@ impl Machine {
             );
         }
         self.reason = None;
+        self.reset_for = None;
         self.state = State::Idle;
         self.run = Some(Run {
             id: run_id.into(),
@@ -818,7 +830,7 @@ impl Machine {
             _ => None,
         };
         let Some(raw) = checked else {
-            self.fail("chunk_check", out);
+            self.check_failed("chunk_check", out);
             return error(
                 req,
                 "chunk_check",
@@ -838,7 +850,7 @@ impl Machine {
         if run.next == run.chunks_total {
             let whole: [u8; 32] = run.hasher.clone().finalize().into();
             if whole != run.sha256 || run.received_bytes != run.size {
-                self.fail("run_check", out);
+                self.check_failed("run_check", out);
                 return error(
                     req,
                     "run_check",
@@ -982,11 +994,13 @@ impl Machine {
     /// The person reset the plotter. Needs a failed or stopped run and a
     /// disconnect and connect of the plotter since then.
     fn reset_done(&mut self, req: u64, msg: &Value, out: &mut Vec<Out>) -> Value {
-        if let Err(e) = self.run_of(req, msg) {
-            return e;
-        }
+        let run_id = match self.run_of(req, msg) {
+            Ok(id) => id.to_string(),
+            Err(e) => return e,
+        };
         match self.state {
             State::Failed | State::Stopped if self.replugged_since_end && self.plugged => {
+                self.reset_for = Some(run_id);
                 self.reason = None;
                 self.unplugged_since_end = false;
                 self.replugged_since_end = false;
@@ -1000,7 +1014,7 @@ impl Machine {
                 );
             }
             // A repeat after the reset.
-            State::Idle if self.run.as_ref().is_some_and(|r| !r.active) => {}
+            State::Idle if self.reset_for.as_deref() == Some(run_id.as_str()) => {}
             _ => return error(req, "state", "The run did not fail and was not stopped."),
         }
         Value::Object(ok(req))
@@ -1193,6 +1207,19 @@ impl Machine {
         }
     }
 
+    /// A chunk or the whole run failed its check. Before the start nothing
+    /// was sent, so the run is dropped and the box is `idle` with the reason;
+    /// a started run is `failed`.
+    fn check_failed(&mut self, reason: &str, out: &mut Vec<Out>) {
+        if matches!(self.state, State::Idle | State::Loaded) {
+            self.drop_run();
+            self.reason = Some(reason.into());
+            self.set_state(State::Idle, out);
+        } else {
+            self.fail(reason, out);
+        }
+    }
+
     fn fail(&mut self, reason: &str, out: &mut Vec<Out>) {
         self.drop_run();
         self.reason = Some(reason.into());
@@ -1211,10 +1238,31 @@ impl Machine {
     }
 
     /// Push the state to every connection when it changed since the last push.
+    ///
+    /// A push that only changes `bytes_sent` goes out at most every
+    /// [`PROGRESS_EVERY`]; a later push carries the newest count.
     fn emit(&mut self, out: &mut Vec<Out>) {
         let now = self.state_msg();
-        if self.last_pushed.as_ref() == Some(&now) {
+        let Some(last) = self.last_pushed.as_ref() else {
+            self.last_pushed = Some(now);
             return;
+        };
+        if *last == now {
+            return;
+        }
+        let only_progress = StateMsg {
+            bytes_sent: now.bytes_sent,
+            ..last.clone()
+        } == now;
+        if only_progress {
+            let t = Instant::now();
+            if self
+                .last_progress_push
+                .is_some_and(|p| t.saturating_duration_since(p) < PROGRESS_EVERY)
+            {
+                return;
+            }
+            self.last_progress_push = Some(t);
         }
         let v = serde_json::to_value(&now).expect("serializes");
         for &id in self.conns.keys() {
