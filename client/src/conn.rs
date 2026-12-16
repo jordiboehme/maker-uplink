@@ -528,11 +528,13 @@ impl Connection {
                 code,
                 message,
                 holder,
+                away_s,
                 ..
             })) => Err(ClientError::Box {
                 code,
                 message,
                 holder,
+                away_s,
             }),
             Ok(Ok(_)) => Err(ClientError::Protocol(
                 "The answer is not ok or error.".into(),

@@ -240,6 +240,9 @@ impl RunSender {
         if self.is_end(&state) {
             return Ok(state);
         }
+        // A push that came before the answer to the state request may say the
+        // same again. A state is reported once.
+        let mut last = state;
         loop {
             let msg = conn
                 .pushes()
@@ -258,6 +261,10 @@ impl RunSender {
                     });
                 }
                 BoxMsg::State(state) => {
+                    if state == last {
+                        continue;
+                    }
+                    last = state.clone();
                     on(Progress::State(state.clone()));
                     if self.is_end(&state) {
                         return Ok(state);

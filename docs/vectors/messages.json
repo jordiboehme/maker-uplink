@@ -318,7 +318,24 @@
         "job_id": "job-1",
         "job_name": "Birthday cards",
         "holder_name": "FlatCraft on Anna's Mac"
-      }
+      },
+      "away_s": null
+    }
+  },
+  {
+    "name": "answer error busy, holder away",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 14,
+      "code": "busy",
+      "message": "Example message for busy.",
+      "holder": {
+        "job_id": "job-1",
+        "job_name": "Birthday cards",
+        "holder_name": "FlatCraft on Anna's Mac"
+      },
+      "away_s": 2400
     }
   },
   {
@@ -428,6 +445,19 @@
       "job_name": "Birthday cards",
       "holder_id": "7f3c9a1e2b4d5a60",
       "holder_name": "FlatCraft on Anna's Mac"
+    }
+  },
+  {
+    "name": "hold with take_over",
+    "direction": "app",
+    "message": {
+      "type": "hold",
+      "req": 5,
+      "job_id": "job-2",
+      "job_name": "Name tags",
+      "holder_id": "0b9e44c1d27a3f85",
+      "holder_name": "FlatCraft on Ben's PC",
+      "take_over": true
     }
   },
   {

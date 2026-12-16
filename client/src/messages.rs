@@ -179,6 +179,10 @@ pub enum Request {
         job_name: String,
         holder_id: String,
         holder_name: String,
+        /// Take the box from a holder that was away long enough. Left out of
+        /// the JSON when false.
+        #[serde(default, skip_serializing_if = "is_false")]
+        take_over: bool,
     },
     Release {
         job_id: String,
@@ -251,12 +255,15 @@ pub enum BoxMsg {
         req: u32,
         extra: Map<String, Value>,
     },
-    /// `holder` is set with `busy`: who holds the box.
+    /// `holder` and `away_s` come with `busy`: who holds the box, and for
+    /// how many seconds the holder has had no connection that holds it (null
+    /// while it has one).
     Error {
         req: u32,
         code: ErrorCode,
         message: String,
         holder: Option<Holder>,
+        away_s: Option<u64>,
     },
     Hello(Hello),
     State(StateMsg),
@@ -310,6 +317,10 @@ impl BoxMsg {
                     None | Some(Value::Null) => None,
                     Some(_) => Some(field(&obj, "holder")?),
                 },
+                away_s: match obj.get("away_s") {
+                    None | Some(Value::Null) => None,
+                    Some(_) => Some(field(&obj, "away_s")?),
+                },
             },
             "hello" => Self::Hello(serde_json::from_value(whole(obj)).map_err(bad)?),
             "state" => Self::State(serde_json::from_value(whole(obj)).map_err(bad)?),
@@ -350,10 +361,13 @@ impl BoxMsg {
                 code,
                 message,
                 holder,
+                away_s,
             } => {
                 let mut v = json!({"type": "error", "req": req, "code": code, "message": message});
-                if let Some(h) = holder {
-                    v["holder"] = serde_json::to_value(h).expect("serializes");
+                // busy has both; away_s is null while the holder is connected.
+                if holder.is_some() || away_s.is_some() {
+                    v["holder"] = serde_json::to_value(holder).expect("serializes");
+                    v["away_s"] = serde_json::to_value(away_s).expect("serializes");
                 }
                 v
             }
@@ -368,6 +382,10 @@ impl BoxMsg {
             Self::PairFailed { reason } => json!({"type": "pair_failed", "reason": reason}),
         }
     }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 mod b64_vec {

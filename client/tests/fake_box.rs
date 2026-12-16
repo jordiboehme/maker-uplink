@@ -78,6 +78,7 @@ fn hold(conn: &Connection, holder_id: &str, name: &str) -> Result<Map<String, Va
             job_name: format!("Job of {name}"),
             holder_id: holder_id.into(),
             holder_name: name.into(),
+            take_over: false,
         },
         T,
     )
@@ -1341,9 +1342,9 @@ fn stop_on_loaded_goes_to_idle() {
     assert!(fb.received().is_empty());
 }
 
-fn expiring_config() -> FakeBoxConfig {
+fn take_over_config(after: Duration) -> FakeBoxConfig {
     FakeBoxConfig {
-        hold_expiry: Duration::from_millis(300),
+        take_over_after: after,
         ..config()
     }
 }
@@ -1359,53 +1360,84 @@ fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
     f()
 }
 
-#[test]
-fn orphaned_hold_expires_when_no_run_is_active() {
-    let fb = FakeBox::start(expiring_config()).unwrap();
-    let watcher = open_other(&fb);
-    let conn = open(&fb);
-    hold(&conn, "gone", "Gone app").unwrap();
-    assert!(fb.state().holder.is_some());
-    // An open connection keeps its hold.
-    std::thread::sleep(Duration::from_millis(900));
-    assert!(fb.state().holder.is_some());
-    conn.close();
-    assert!(wait_until(T, || fb.state().holder.is_none()));
-    // The watcher saw the push with holder null, and a new app may hold.
-    let mut saw_null = false;
-    while let Ok(msg) = watcher.pushes().recv_timeout(Duration::from_secs(2)) {
-        if let BoxMsg::State(s) = msg {
-            saw_null = s.holder.is_none();
-            if saw_null {
-                break;
-            }
-        }
+fn take_over(conn: &Connection, holder_id: &str, name: &str) -> Result<Map<String, Value>, ClientError> {
+    conn.request(
+        Request::Hold {
+            job_id: format!("job-{holder_id}"),
+            job_name: format!("Job of {name}"),
+            holder_id: holder_id.into(),
+            holder_name: name.into(),
+            take_over: true,
+        },
+        T,
+    )
+}
+
+/// The `away_s` of a `busy` answer.
+fn busy_away(err: ClientError) -> Option<u64> {
+    match err {
+        ClientError::Box {
+            code: ErrorCode::Busy,
+            holder: Some(_),
+            away_s,
+            ..
+        } => away_s,
+        other => panic!("not busy: {other:?}"),
     }
-    assert!(saw_null, "no state push with holder null");
-    let other = open_other(&fb);
-    hold(&other, "next", "Next app").unwrap();
-    fb.stop();
 }
 
 #[test]
-fn orphaned_hold_stays_while_a_run_is_active() {
-    let fb = FakeBox::start(expiring_config()).unwrap();
+fn take_over_after_the_holder_was_away() {
+    let fb = FakeBox::start(take_over_config(Duration::from_millis(300))).unwrap();
+    let conn = open(&fb);
+    hold(&conn, "gone", "Gone app").unwrap();
+    let other = open_other(&fb);
+    // While the holder is connected, away_s is null.
+    assert_eq!(busy_away(hold(&other, "next", "Next app").unwrap_err()), None);
+    assert_eq!(busy_away(take_over(&other, "next", "Next app").unwrap_err()), None);
+    conn.close();
+    // The hold does not end by itself.
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(fb.state().holder.unwrap().holder_name, "Gone app");
+    assert!(busy_away(hold(&other, "next", "Next app").unwrap_err()).is_some());
+    // With take_over the other app gets it.
+    take_over(&other, "next", "Next app").unwrap();
+    assert_eq!(fb.state().holder.unwrap().holder_name, "Next app");
+    // The old holder is now the one that is refused.
+    let back = open(&fb);
+    assert_eq!(busy_away(hold(&back, "gone", "Gone app").unwrap_err()), None);
+}
+
+#[test]
+fn take_over_refused_too_early() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    hold(&conn, "gone", "Gone app").unwrap();
+    conn.close();
+    let other = open_other(&fb);
+    assert!(wait_until(T, || {
+        matches!(busy_away(take_over(&other, "next", "Next app").unwrap_err()), Some(s) if s < 30 * 60)
+    }));
+    assert_eq!(fb.state().holder.unwrap().holder_name, "Gone app");
+    // The holder may come back and hold again.
+    let back = open(&fb);
+    hold(&back, "gone", "Gone app").unwrap();
+}
+
+#[test]
+fn take_over_refused_while_a_run_is_active() {
+    let fb = FakeBox::start(take_over_config(Duration::from_millis(100))).unwrap();
     let conn = open(&fb);
     let run = gpgl_run(20);
     let p = prepare(&run, run.len() / 2 + 20);
     load(&conn, "r1", &p);
     assert_eq!(fb.state().state, State::Loaded);
     conn.close();
-    std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(fb.state().state, State::Loaded);
-    assert!(fb.state().holder.is_some());
-    // Another app is still refused.
+    std::thread::sleep(Duration::from_millis(400));
     let other = open_other(&fb);
-    assert_eq!(
-        code(hold(&other, "next", "Next app").unwrap_err()),
-        ErrorCode::Busy
-    );
-    fb.stop();
+    assert!(busy_away(take_over(&other, "next", "Next app").unwrap_err()).is_some());
+    assert_eq!(fb.state().holder.unwrap().holder_name, "Desk");
+    assert_eq!(fb.state().state, State::Loaded);
 }
 
 #[test]

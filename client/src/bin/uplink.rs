@@ -68,7 +68,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "send" => {
             let a = Args::parse(rest, 2, true)?;
-            send_cmd(&a.addr()?, &a.key()?, &a.positional[1])
+            send_cmd(&a, &a.key()?, &a.positional[1])
         }
         "stop" => {
             let a = Args::parse(rest, 1, true)?;
@@ -267,7 +267,8 @@ fn random_hex(bytes: usize) -> Result<String, String> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn send_cmd(addr: &SocketAddr, key: &PairedKey, file: &str) -> Result<(), String> {
+fn send_cmd(args: &Args, key: &PairedKey, file: &str) -> Result<(), String> {
+    let addr = &args.addr()?;
     let bytes = std::fs::read(file).map_err(|e| format!("I cannot read {file}: {e}"))?;
     let name = std::path::Path::new(file)
         .file_name()
@@ -299,6 +300,7 @@ fn send_cmd(addr: &SocketAddr, key: &PairedKey, file: &str) -> Result<(), String
             job_name: spec.name.clone(),
             holder_id: holder_id.clone(),
             holder_name: APP_NAME.into(),
+            take_over: false,
         },
         T,
     )
@@ -310,15 +312,21 @@ fn send_cmd(addr: &SocketAddr, key: &PairedKey, file: &str) -> Result<(), String
     };
     let end = match result {
         Ok(end) => {
-            // A failed release adds nothing to say: the hold ends by itself.
+            // The run is over; a failed release only keeps the box held
+            // until another app takes it over.
             let _ = conn.request(release, T);
             conn.close();
             end
         }
         Err(ClientError::Disconnected) => {
             conn.close();
+            let stop_hint = format!(
+                "uplink stop {} --key {}",
+                args.positional[0],
+                args.key_file.as_deref().unwrap_or_default()
+            );
             return Err(lost_connection(
-                addr, key, &run_id, &spec.name, &holder_id, release,
+                addr, key, &run_id, &spec.name, &holder_id, release, &stop_hint,
             ));
         }
         Err(e) => {
@@ -375,7 +383,8 @@ fn send_held(conn: &Connection, sender: &mut RunSender) -> Result<StateMsg, Clie
 }
 
 /// The connection dropped. Open one new connection, hold again with the same
-/// holder id and release, so the box is free for the next app.
+/// holder id and release, so the box is free for the next app. Say whether the
+/// run is still on the box and how to stop it.
 fn lost_connection(
     addr: &SocketAddr,
     key: &PairedKey,
@@ -383,11 +392,14 @@ fn lost_connection(
     name: &str,
     holder_id: &str,
     release: Request,
+    stop_hint: &str,
 ) -> String {
     eprintln!("The connection to the box was lost. Trying once to release the box.");
+    let mut state: Option<StateMsg> = None;
     let released = Connection::open(*addr, &Credentials::Key(key.clone()), T)
         .map_err(|e| e.to_string())
-        .and_then(|(c, _)| {
+        .and_then(|(c, hello)| {
+            state = Some(hello.state);
             let r = c
                 .request(
                     Request::Hold {
@@ -395,6 +407,7 @@ fn lost_connection(
                         job_name: name.into(),
                         holder_id: holder_id.into(),
                         holder_name: APP_NAME.into(),
+                        take_over: false,
                     },
                     T,
                 )
@@ -403,10 +416,25 @@ fn lost_connection(
             c.close();
             r
         });
+    let ours = state
+        .as_ref()
+        .filter(|s| s.run_id.as_deref() == Some(run_id));
+    let run = match ours.map(|s| s.state) {
+        Some(State::Running | State::Stalled | State::Paused | State::Sent) => format!(
+            "The run is still on the box. A streamed run waits for its next chunk. To stop it, run: {stop_hint}"
+        ),
+        Some(State::Loaded) => format!(
+            "The run is loaded but not started. The box drops it after a minute. To drop it now, run: {stop_hint}"
+        ),
+        Some(_) => "The run is no longer going on the box.".into(),
+        None => format!(
+            "The run may still be on the box. Check with \"uplink state\". To stop it, run: {stop_hint}"
+        ),
+    };
     match released {
-        Ok(_) => "The connection to the box was lost. I released the box. The run may still be on the box. Check with \"uplink state\".".into(),
+        Ok(_) => format!("The connection to the box was lost. I released the box. {run}"),
         Err(why) => format!(
-            "The connection to the box was lost and I could not release the box: {why} The hold ends by itself after 2 minutes when no run is active. The holder id was {holder_id}."
+            "The connection to the box was lost and I could not release the box: {why} The box stays held by this app. Another app can take it over when no run is active and this app was away for 30 minutes. The holder id was {holder_id}. {run}"
         ),
     }
 }

@@ -56,7 +56,7 @@ The key file holds a secret. Keep it private. `uplink` warns when other users ca
 
 `uplink pair` prints the key to stdout. Save it with `umask 077; uplink pair <addr> > key.json`, so only you can read the file.
 
-`uplink send` holds the box, loads the run, starts it, shows the progress and lets go of the box at the end. It exits with 0 when the run is done and with 1 when it fails. If the connection drops, it opens one new connection, holds again with the same holder id, releases the box and stops with a message. It does not continue the run. If the release fails, it prints the holder id. The hold then ends by itself after 2 minutes when no run is active. Use `uplink state` to see what the box does.
+`uplink send` holds the box, loads the run, starts it, shows the progress and lets go of the box at the end. It exits with 0 when the run is done and with 1 when it fails. If the connection drops, it opens one new connection, holds again with the same holder id, releases the box and stops with a message. It does not continue the run. A run that was started stays on the box: a streamed run waits for its next chunk. The message says how to stop it with `uplink stop`. If the release fails, it prints the holder id. The box then stays held: a hold never ends by itself. Another app can take the box over when this app was away for 30 minutes and no run is active. Use `uplink state` to see what the box does.
 
 ## Tests
 

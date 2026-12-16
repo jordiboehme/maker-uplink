@@ -25,6 +25,10 @@ pub enum ClientError {
         message: String,
         /// Who holds the box, with `busy`.
         holder: Option<Holder>,
+        /// With `busy`: how many seconds the holder has had no connection
+        /// that holds the box. None while it has one. Material may still be
+        /// on the mat, so warn the person before a take-over.
+        away_s: Option<u64>,
     },
     #[error("{}", pair_failed_text(*.0))]
     PairFailed(PairFailReason),

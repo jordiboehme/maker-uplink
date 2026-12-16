@@ -116,9 +116,10 @@ pub(crate) struct Machine {
     chunk_max_bytes: usize,
     pairing_window: Duration,
     load_timeout: Duration,
-    hold_expiry: Duration,
-    /// Since when no connection holds the hold.
-    orphaned_since: Option<Instant>,
+    take_over_after: Duration,
+    /// Since when the holder has had no connection that holds the box. None
+    /// while it has one, or when nobody holds the box.
+    away_since: Option<Instant>,
     driver: &'static str,
 
     keys: Vec<BoxKey>,
@@ -214,8 +215,8 @@ impl Machine {
             chunk_max_bytes: cfg.chunk_max_bytes,
             pairing_window: cfg.pairing_window,
             load_timeout: cfg.load_timeout,
-            hold_expiry: cfg.hold_expiry,
-            orphaned_since: None,
+            take_over_after: cfg.take_over_after,
+            away_since: None,
             driver: cfg.driver,
             keys: cfg
                 .keys
@@ -536,9 +537,9 @@ impl Machine {
                 self.conns.remove(&conn);
                 return out;
             }
-            Some("hold") => self.hold(conn, req, msg),
+            Some("hold") => self.hold(conn, req, msg, now),
             Some("release") => self.release(req, msg),
-            Some("upload") => self.upload(conn, req, msg),
+            Some("upload") => self.upload(conn, req, msg, now),
             Some("chunk") => self.chunk(req, msg, data, now, &mut out),
             Some("start") => self.start(conn, req, msg, &mut out),
             Some("pause") => self.pause(req, msg, &mut out),
@@ -654,14 +655,41 @@ impl Machine {
         }
     }
 
-    fn busy(&self, req: u64) -> Value {
+    fn busy(&self, req: u64, now: Instant) -> Value {
         let h = self.holder.as_ref().expect("busy needs a holder");
+        let away_s = self
+            .away_since
+            .map(|t| now.saturating_duration_since(t).as_secs());
         json!({"type": "error", "req": req, "code": "busy",
                "message": format!("{} holds the box for the job {}.", h.holder_name, h.job_name),
-               "holder": {"job_id": h.job_id, "job_name": h.job_name, "holder_name": h.holder_name}})
+               "holder": {"job_id": h.job_id, "job_name": h.job_name, "holder_name": h.holder_name},
+               "away_s": away_s})
     }
 
-    fn hold(&mut self, conn: ConnId, req: u64, msg: &Value) -> Value {
+    /// A run is on the box that a take-over must not cut off.
+    fn run_active(&self) -> bool {
+        matches!(
+            self.state,
+            State::Loaded | State::Running | State::Stalled | State::Paused | State::Sent
+        )
+    }
+
+    /// Keep `away_since` up to date: set it when the holder's last holding
+    /// connection is gone, clear it when one holds again.
+    fn track_away(&mut self, now: Instant) {
+        let connected = self.holder.as_ref().is_some_and(|h| {
+            self.conns
+                .values()
+                .any(|c| c.holder_id.as_deref() == Some(h.holder_id.as_str()))
+        });
+        if self.holder.is_none() || connected {
+            self.away_since = None;
+        } else if self.away_since.is_none() {
+            self.away_since = Some(now);
+        }
+    }
+
+    fn hold(&mut self, conn: ConnId, req: u64, msg: &Value, now: Instant) -> Value {
         let fields = ["job_id", "job_name", "holder_id", "holder_name"].map(|f| str_field(msg, f));
         let [
             Some(job_id),
@@ -676,12 +704,22 @@ impl Machine {
                 "Hold needs job_id, job_name, holder_id and holder_name.",
             );
         };
+        let take_over = msg.get("take_over").and_then(Value::as_bool) == Some(true);
+        self.track_away(now);
         if self
             .holder
             .as_ref()
             .is_some_and(|h| h.holder_id != holder_id)
         {
-            return self.busy(req);
+            // A hold never ends by itself. Another app may take it over only
+            // when the holder was away long enough and no run is active.
+            let away_long = self
+                .away_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.take_over_after);
+            if !(take_over && away_long && !self.run_active()) {
+                return self.busy(req, now);
+            }
+            self.waiting = None;
         }
         self.holder = Some(HolderRec {
             job_id: job_id.into(),
@@ -692,6 +730,7 @@ impl Machine {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.holder_id = Some(holder_id.into());
         }
+        self.away_since = None;
         Value::Object(ok(req))
     }
 
@@ -712,18 +751,19 @@ impl Machine {
     }
 
     /// The holder check for upload: `None` when `conn` holds the box.
-    fn need_holder(&self, conn: ConnId, req: u64) -> Option<Value> {
+    fn need_holder(&mut self, conn: ConnId, req: u64, now: Instant) -> Option<Value> {
+        self.track_away(now);
         if self.is_holder(conn) {
             None
         } else if self.holder.is_some() {
-            Some(self.busy(req))
+            Some(self.busy(req, now))
         } else {
             Some(error(req, "not_holder", "Hold the box first."))
         }
     }
 
-    fn upload(&mut self, conn: ConnId, req: u64, msg: &Value) -> Value {
-        if let Some(e) = self.need_holder(conn, req) {
+    fn upload(&mut self, conn: ConnId, req: u64, msg: &Value, now: Instant) -> Value {
+        if let Some(e) = self.need_holder(conn, req, now) {
             return e;
         }
         let (Some(run_id), Some(name), Some(kind)) = (
@@ -1137,7 +1177,7 @@ impl Machine {
             self.set_state(State::Done, &mut out);
         }
 
-        self.expire_hold(now);
+        self.track_away(now);
 
         if self.state == State::Running {
             self.budget = if self.speed == u64::MAX {
@@ -1154,33 +1194,6 @@ impl Machine {
         }
         self.emit(&mut out);
         out
-    }
-
-    /// A hold ends by itself when no connection has held it for `hold_expiry`
-    /// and no run is active. The state push comes from `emit`.
-    fn expire_hold(&mut self, now: Instant) {
-        let Some(h) = &self.holder else {
-            self.orphaned_since = None;
-            return;
-        };
-        let connected = self
-            .conns
-            .values()
-            .any(|c| c.holder_id.as_deref() == Some(h.holder_id.as_str()));
-        let active = matches!(
-            self.state,
-            State::Loaded | State::Running | State::Stalled | State::Paused | State::Sent
-        );
-        if connected || active {
-            self.orphaned_since = None;
-            return;
-        }
-        let since = *self.orphaned_since.get_or_insert(now);
-        if now.saturating_duration_since(since) >= self.hold_expiry {
-            self.holder = None;
-            self.waiting = None;
-            self.orphaned_since = None;
-        }
     }
 
     /// Give whole commands to the plotter while the budget lasts. Every point

@@ -127,3 +127,49 @@ fn cli_send_releases_the_box_after_a_lost_connection() {
     assert!(fb.state().holder.is_none(), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_send_lost_mid_run_says_how_to_stop() {
+    let fb = FakeBox::start(FakeBoxConfig {
+        driver: "silhouette-gpgl",
+        chunk_max_bytes: 4096,
+        ..FakeBoxConfig::default()
+    })
+    .unwrap();
+    let addr = fb.addr().to_string();
+    let dir = std::env::temp_dir().join(format!("uplink-cli-mid-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    fb.open_pairing();
+    let out = std::thread::scope(|s| {
+        let h = s.spawn(|| uplink(&["pair", &addr]));
+        assert!(fb.wait_pair_pending(T));
+        fb.press();
+        h.join().unwrap()
+    });
+    let key_file = dir.join("key.json");
+    std::fs::write(&key_file, &out.stdout).unwrap();
+    let file = dir.join("run.gpgl");
+    std::fs::write(&file, run_file(520)).unwrap();
+    // The plotter is slow, so the run is still going when the link drops.
+    fb.set_speed(1000);
+    let key = key_file.to_str().unwrap();
+    let out = std::thread::scope(|s| {
+        let h = s.spawn(|| uplink(&["send", &addr, "--key", key, file.to_str().unwrap()]));
+        assert!(fb.wait_state(State::Running, T));
+        fb.drop_connections();
+        h.join().unwrap()
+    });
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("still on the box"), "{said}");
+    assert!(
+        said.contains(&format!("uplink stop {addr} --key {key}")),
+        "{said}"
+    );
+    assert!(fb.state().holder.is_none(), "{said}");
+    assert!(matches!(
+        fb.state().state,
+        State::Running | State::Stalled
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}

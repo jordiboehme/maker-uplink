@@ -76,9 +76,11 @@ pub struct FakeBoxConfig {
     /// The box closes a connection after this long without a frame from the
     /// app. 30 s like the real box; shorter for tests.
     pub idle_close: Duration,
-    /// A hold ends by itself when no connection has held it for this long and
-    /// no run is active. 120 s like the real box; shorter for tests.
-    pub hold_expiry: Duration,
+    /// Another app may take the box with `hold` and `take_over` when the
+    /// holder had no connection holding it for this long and no run is
+    /// active. 30 minutes like the real box; shorter for tests. A hold never
+    /// ends by itself.
+    pub take_over_after: Duration,
     /// Where to listen. Port 0 picks a free port.
     pub addr: SocketAddr,
 }
@@ -93,7 +95,7 @@ impl Default for FakeBoxConfig {
             keys: Vec::new(),
             driver: "test",
             idle_close: Duration::from_secs(30),
-            hold_expiry: Duration::from_secs(120),
+            take_over_after: Duration::from_secs(30 * 60),
             addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         }
     }

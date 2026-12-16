@@ -142,7 +142,7 @@ fn box_error_is_returned() {
         )
         .unwrap_err();
     assert!(
-        matches!(&err, ClientError::Box { code: ErrorCode::State, message, holder: None } if message == "No run is loaded."),
+        matches!(&err, ClientError::Box { code: ErrorCode::State, message, holder: None, away_s: None } if message == "No run is loaded."),
         "{err:?}"
     );
     // The connection still works.
@@ -160,6 +160,7 @@ fn busy_error_names_the_holder() {
                 job_name: "Stickers".into(),
                 holder_id: "h9".into(),
                 holder_name: "Laptop".into(),
+                take_over: false,
             },
             T,
         )
@@ -172,6 +173,7 @@ fn busy_error_names_the_holder() {
                 job_name: "Cards".into(),
                 holder_id: "h1".into(),
                 holder_name: "Desktop".into(),
+                take_over: false,
             },
             T,
         )
@@ -181,8 +183,11 @@ fn busy_error_names_the_holder() {
             code: ErrorCode::Busy,
             message,
             holder,
+            away_s,
         } => {
             assert!(!message.is_empty());
+            // The holder's connection is open.
+            assert_eq!(away_s, None);
             assert_eq!(
                 holder,
                 Some(Holder {
@@ -320,6 +325,7 @@ fn send_chunk_sends_its_frames() {
             job_name: "Cards".into(),
             holder_id: "h1".into(),
             holder_name: "Desktop".into(),
+            take_over: false,
         },
         T,
     )

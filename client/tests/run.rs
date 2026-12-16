@@ -46,6 +46,7 @@ fn hold(conn: &Connection) {
             job_name: "Test job".into(),
             holder_id: HOLDER_ID.into(),
             holder_name: "Run tests".into(),
+            take_over: false,
         },
         T,
     )
@@ -359,13 +360,17 @@ fn pump_passes_events_to_the_caller() {
     s.start(&conn).unwrap();
 
     let mut events: Vec<Event> = Vec::new();
+    let mut pressed = false;
     let end = with_watchdog(
         Duration::from_secs(10),
         || fb.set_plotter_ready(true),
         || {
             s.pump(&conn, &mut |p| match p {
                 // The run waits in sent; the person presses the button.
-                Progress::State(m) if m.state == State::Sent => fb.press(),
+                Progress::State(m) if m.state == State::Sent && !pressed => {
+                    pressed = true;
+                    fb.press();
+                }
                 Progress::Event(e) => {
                     events.push(e);
                     conn.request(
