@@ -1296,10 +1296,7 @@ impl Machine {
     /// `H`. With no chunk in a slot (stalled) that is at once. A paused run
     /// stays paused; after `resume` it finishes its chunk and fails.
     fn chunk_check_failed(&mut self, out: &mut Vec<Out>) {
-        let started = matches!(
-            self.state,
-            State::Running | State::Stalled | State::Paused
-        );
+        let started = matches!(self.state, State::Running | State::Stalled | State::Paused);
         match self.run.as_mut() {
             Some(run) if started && !run.slots.is_empty() => {
                 run.failing = Some("chunk_check".into());

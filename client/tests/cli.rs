@@ -172,9 +172,6 @@ fn cli_send_lost_mid_run_says_how_to_stop() {
         "{said}"
     );
     assert!(fb.state().holder.is_none(), "{said}");
-    assert!(matches!(
-        fb.state().state,
-        State::Running | State::Stalled
-    ));
+    assert!(matches!(fb.state().state, State::Running | State::Stalled));
     let _ = std::fs::remove_dir_all(&dir);
 }

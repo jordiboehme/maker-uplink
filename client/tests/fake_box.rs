@@ -1360,7 +1360,11 @@ fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
     f()
 }
 
-fn take_over(conn: &Connection, holder_id: &str, name: &str) -> Result<Map<String, Value>, ClientError> {
+fn take_over(
+    conn: &Connection,
+    holder_id: &str,
+    name: &str,
+) -> Result<Map<String, Value>, ClientError> {
     conn.request(
         Request::Hold {
             job_id: format!("job-{holder_id}"),
@@ -1393,8 +1397,14 @@ fn take_over_after_the_holder_was_away() {
     hold(&conn, "gone", "Gone app").unwrap();
     let other = open_other(&fb);
     // While the holder is connected, away_s is null.
-    assert_eq!(busy_away(hold(&other, "next", "Next app").unwrap_err()), None);
-    assert_eq!(busy_away(take_over(&other, "next", "Next app").unwrap_err()), None);
+    assert_eq!(
+        busy_away(hold(&other, "next", "Next app").unwrap_err()),
+        None
+    );
+    assert_eq!(
+        busy_away(take_over(&other, "next", "Next app").unwrap_err()),
+        None
+    );
     conn.close();
     // The hold does not end by itself.
     std::thread::sleep(Duration::from_millis(600));
@@ -1405,7 +1415,10 @@ fn take_over_after_the_holder_was_away() {
     assert_eq!(fb.state().holder.unwrap().holder_name, "Next app");
     // The old holder is now the one that is refused.
     let back = open(&fb);
-    assert_eq!(busy_away(hold(&back, "gone", "Gone app").unwrap_err()), None);
+    assert_eq!(
+        busy_away(hold(&back, "gone", "Gone app").unwrap_err()),
+        None
+    );
 }
 
 #[test]
@@ -1445,16 +1458,17 @@ fn malformed_intro_is_closed() {
     use std::io::{Read, Write};
     let fb = FakeBox::start(config()).unwrap();
     let key: Vec<u8> = KEY_ID.to_vec();
-    let mut bad: Vec<Vec<u8>> = Vec::new();
-    // Bad magic.
-    bad.push([b"MKUQ".as_slice(), &[1, 1], &key].concat());
-    // No versions.
-    bad.push([b"MKUP".as_slice(), &[0], &key].concat());
-    // More than 8 versions.
-    bad.push([b"MKUP".as_slice(), &[9, 1, 2, 3, 4, 5, 6, 7, 8, 9], &key].concat());
-    // Not ascending, and a repeat.
-    bad.push([b"MKUP".as_slice(), &[2, 2, 1], &key].concat());
-    bad.push([b"MKUP".as_slice(), &[2, 1, 1], &key].concat());
+    let bad: Vec<Vec<u8>> = vec![
+        // Bad magic.
+        [b"MKUQ".as_slice(), &[1, 1], &key].concat(),
+        // No versions.
+        [b"MKUP".as_slice(), &[0], &key].concat(),
+        // More than 8 versions.
+        [b"MKUP".as_slice(), &[9, 1, 2, 3, 4, 5, 6, 7, 8, 9], &key].concat(),
+        // Not ascending, and a repeat.
+        [b"MKUP".as_slice(), &[2, 2, 1], &key].concat(),
+        [b"MKUP".as_slice(), &[2, 1, 1], &key].concat(),
+    ];
     for intro in bad {
         let mut raw = std::net::TcpStream::connect(fb.addr()).unwrap();
         raw.set_read_timeout(Some(T)).unwrap();
@@ -1501,9 +1515,11 @@ fn send_frames(
         at += n;
     }
     conn.request_with_frames(
-        obj(json!({"type": "chunk", "run_id": run_id, "index": chunk.index,
+        obj(
+            json!({"type": "chunk", "run_id": run_id, "index": chunk.index,
                    "size": chunk.raw.len(), "packed_size": chunk.packed.len(),
-                   "sha256": hex(&chunk.sha256)})),
+                   "sha256": hex(&chunk.sha256)}),
+        ),
         &frames,
         T,
     )

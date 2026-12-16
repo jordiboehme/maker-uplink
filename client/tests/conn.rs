@@ -566,6 +566,10 @@ fn silent_box_after_a_chunk_is_a_dead_link() {
         conn.send_chunk("r1", &p.chunks[0], T).unwrap_err(),
         ClientError::Disconnected
     );
-    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
     drop(fb);
 }

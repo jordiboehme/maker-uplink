@@ -493,9 +493,7 @@ impl Connection {
         // Raw deflate is never empty, so this is a chunk made by hand. The box
         // takes no empty data frame and no chunk without one.
         if chunk.packed.is_empty() {
-            return Err(ClientError::Protocol(
-                "A chunk has no packed bytes.".into(),
-            ));
+            return Err(ClientError::Protocol("A chunk has no packed bytes.".into()));
         }
         let req = Request::Chunk {
             run_id: run_id.to_string(),
