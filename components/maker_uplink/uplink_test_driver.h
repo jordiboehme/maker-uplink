@@ -2,10 +2,9 @@
 // It has no allow-list and no rule for the last command.
 #pragma once
 
-#include <sodium.h>
-
 #include <array>
 #include <cstdint>
+#include <memory>
 
 #include "uplink_ports.h"
 
@@ -17,6 +16,7 @@ class TestDriver : public Driver {
   static constexpr size_t kBufferBytes = 4096;
 
   explicit TestDriver(uint64_t bytes_per_second);
+  ~TestDriver() override;
 
   const char *name() const override { return "test"; }
   bool allows(std::span<const uint8_t>) const override { return true; }
@@ -50,7 +50,8 @@ class TestDriver : public Driver {
   uint64_t credit_ = 0;       // byte-milliseconds not yet turned into a byte
   uint64_t last_byte_ms_ = 0;
   bool failed_ = false;
-  crypto_hash_sha256_state sha_;
+  struct Sha;  // the SHA-256 state, kept out of this header
+  std::unique_ptr<Sha> sha_;
 };
 
 }  // namespace maker_uplink::core

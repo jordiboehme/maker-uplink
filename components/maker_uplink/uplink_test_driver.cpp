@@ -1,19 +1,27 @@
 #include "uplink_test_driver.h"
 
+#include <sodium.h>
+
 #include <algorithm>
 
 namespace maker_uplink::core {
 
-TestDriver::TestDriver(uint64_t bytes_per_second) : rate_(bytes_per_second == 0 ? 1 : bytes_per_second) {
-  crypto_hash_sha256_init(&sha_);
+struct TestDriver::Sha {
+  crypto_hash_sha256_state state;
+};
+
+TestDriver::TestDriver(uint64_t bytes_per_second) : rate_(bytes_per_second == 0 ? 1 : bytes_per_second), sha_(new Sha) {
+  crypto_hash_sha256_init(&sha_->state);
 }
+
+TestDriver::~TestDriver() = default;
 
 void TestDriver::begin_run() {
   total_ = 0;
   drained_ = 0;
   credit_ = 0;
   last_byte_ms_ = 0;
-  crypto_hash_sha256_init(&sha_);
+  crypto_hash_sha256_init(&sha_->state);
 }
 
 void TestDriver::advance(uint64_t now_ms) {
@@ -48,7 +56,7 @@ size_t TestDriver::offer(std::span<const uint8_t> bytes, uint64_t now_ms) {
   const size_t take = std::min(room, bytes.size());
   if (take == 0) return 0;
   if (waiting == 0) credit_ = 0;
-  crypto_hash_sha256_update(&sha_, bytes.data(), take);
+  crypto_hash_sha256_update(&sha_->state, bytes.data(), take);
   total_ += take;
   return take;
 }
@@ -68,7 +76,7 @@ bool TestDriver::machine_idle(uint64_t now_ms) {
 void TestDriver::end_run() { failed_ = false; }
 
 std::array<uint8_t, 32> TestDriver::sha256() const {
-  crypto_hash_sha256_state copy = sha_;
+  crypto_hash_sha256_state copy = sha_->state;
   std::array<uint8_t, 32> out{};
   crypto_hash_sha256_final(&copy, out.data());
   return out;

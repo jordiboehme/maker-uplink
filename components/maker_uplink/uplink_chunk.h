@@ -61,6 +61,7 @@ enum class CheckFailure {
   BadSize,         // size is 0
   BadDeflate,      // the packed bytes are not raw deflate
   TooLong,         // unpacks to more than size
+  TrailingBytes,   // packed bytes after the end of the deflate stream
   TooShort,        // unpacks to less than size
   BadSha,          // the SHA-256 of the raw bytes is not the one given
   BadCommand,      // a command is too long, or the chunk ends inside one

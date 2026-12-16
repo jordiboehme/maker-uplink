@@ -84,6 +84,9 @@ class Inflater {
 
   enum class Step { Data, Done, Error };
 
+  // Packed bytes the stream did not use. Meaningful once Done came.
+  size_t unused() const { return in_left_; }
+
   // Unpacks into the window. tinfl wants the output space to end at the end of
   // the window, so one call gives up to the rest of the window, never more.
   // `out` is the new bytes; it stays valid until the next call. Done comes
@@ -169,6 +172,7 @@ CheckResult check_chunk(std::span<const uint8_t> packed, uint64_t size, std::spa
     if (step == Inflater::Step::Done) break;
   }
   if (produced < size) return CheckResult::fail(CheckFailure::TooShort);
+  if (st->inflater.unused() != 0) return CheckResult::fail(CheckFailure::TrailingBytes);
   if (st->splitter.in_command()) return CheckResult::fail(CheckFailure::BadCommand);
   uint8_t digest[32];
   crypto_hash_sha256_final(&st->sha, digest);

@@ -237,6 +237,17 @@ TEST_CASE("garbage_deflate_fails") {
   CHECK(!check_chunk(std::span<const uint8_t>(), 10, sha, driver, false).ok);
 }
 
+TEST_CASE("trailing_bytes_after_deflate_end_fail") {
+  TestDriver driver(1000);
+  const Bytes raw = join(kCommands);
+  Bytes packed = pack(raw);
+  CHECK(check_chunk(packed, raw.size(), sha_of(raw), driver, false).ok);
+  packed.push_back(0);
+  const CheckResult r = check_chunk(packed, raw.size(), sha_of(raw), driver, false);
+  CHECK(!r.ok);
+  CHECK(r.reason == CheckFailure::TrailingBytes);
+}
+
 TEST_CASE("chunk_ending_inside_command_fails") {
   TestDriver driver(1000);
   const Bytes raw = bytes("M1,1\x03" "D2,2");

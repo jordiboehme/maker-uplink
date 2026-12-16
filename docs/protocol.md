@@ -236,7 +236,7 @@ Before any byte of a chunk reaches the plotter, the box checks it. A chunk fails
 
 1. `packed_size` is at most `slot_bytes`, and `size` is above 0 and at most `chunk_max_bytes`.
 2. The data frames follow the frame rules (see Frames) and hold exactly `packed_size` bytes.
-3. The packed bytes unpack as raw deflate to exactly `size` bytes. The box stops unpacking after `size` bytes, so a chunk cannot make it unpack more.
+3. The packed bytes unpack as raw deflate to exactly `size` bytes. The box stops unpacking after `size` bytes, so a chunk cannot make it unpack more. The packed bytes end where the deflate stream ends; extra bytes fail.
 4. The SHA-256 of the raw bytes is `sha256`.
 5. The raw bytes are whole commands by the framing rule. A chunk that ends inside a command fails.
 6. Every command is on the driver's allow-list. The list belongs to the driver. For `silhouette-gpgl` it never has a command that starts with `FB` or `TB72`: both change the plotter's calibration for good. The list itself follows FlatCraft's GPGL facts (`docs/protocol/driving.md` and `docs/protocol/gpgl.md`, section "Safety allowlist", in the FlatCraft repository).
