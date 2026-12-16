@@ -319,6 +319,24 @@ fn bad_chunk_hash_fails_the_run() {
 }
 
 #[test]
+fn trailing_bytes_after_deflate_end_fail_the_chunk_check() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    hold(&conn, "h1", "Desk").unwrap();
+    upload(&conn, "r1", &p).unwrap();
+    let mut bad = p.chunks[0].clone();
+    bad.packed.push(0);
+    assert_eq!(
+        code(conn.send_chunk("r1", &bad, T).unwrap_err()),
+        ErrorCode::ChunkCheck
+    );
+    assert_eq!(fb.state().state, State::Idle);
+    assert!(fb.received().is_empty());
+}
+
+#[test]
 fn whole_run_hash_is_checked_at_the_last_chunk() {
     let fb = FakeBox::start(config()).unwrap();
     let conn = open(&fb);

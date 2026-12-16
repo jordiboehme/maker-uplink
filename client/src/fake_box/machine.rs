@@ -197,15 +197,13 @@ fn str_field<'a>(msg: &'a Value, name: &str) -> Option<&'a str> {
     msg.get(name).and_then(Value::as_str)
 }
 
-/// Unpack raw deflate, at most `limit` bytes. `None` when it is not valid
-/// or longer.
+/// Unpack raw deflate, at most `limit` bytes. `None` when it is not valid,
+/// longer, or followed by extra bytes.
 fn unpack_limited(packed: &[u8], limit: u64) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    DeflateDecoder::new(packed)
-        .take(limit + 1)
-        .read_to_end(&mut out)
-        .ok()?;
-    (out.len() as u64 <= limit).then_some(out)
+    let mut decoder = DeflateDecoder::new(packed);
+    (&mut decoder).take(limit + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 <= limit && decoder.total_in() == packed.len() as u64).then_some(out)
 }
 
 impl Machine {
