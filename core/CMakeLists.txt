@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(maker_uplink_core LANGUAGES CXX)
+project(maker_uplink_core LANGUAGES C CXX)
 
 option(UPLINK_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
@@ -16,7 +16,7 @@ file(GLOB UPLINK_CORE_SOURCES CONFIGURE_DEPENDS "${UPLINK_COMPONENT_DIR}/uplink_
 
 add_library(uplink_core STATIC ${UPLINK_CORE_SOURCES})
 target_include_directories(uplink_core PUBLIC "${UPLINK_COMPONENT_DIR}")
-target_link_libraries(uplink_core PUBLIC uplink_arduinojson)
+target_link_libraries(uplink_core PUBLIC uplink_arduinojson noise_c sodium uplink_mlkem)
 target_compile_options(uplink_core PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Werror)
 
 if(UPLINK_SANITIZE)
@@ -32,7 +32,10 @@ add_executable(uplink_core_tests
   tests/vectors.cpp
   tests/wire_test.cpp
   tests/messages_test.cpp
-  tests/design_rules.cpp)
+  tests/design_rules.cpp
+  tests/noise_initiator.cpp
+  tests/noise_test.cpp
+  tests/kem_test.cpp)
 target_link_libraries(uplink_core_tests PRIVATE uplink_core uplink_doctest)
 target_compile_options(uplink_core_tests PRIVATE -Wall -Wextra -Werror)
 target_compile_definitions(uplink_core_tests PRIVATE

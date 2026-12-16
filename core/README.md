@@ -28,4 +28,4 @@ ctest --test-dir build/core --output-on-failure
 
 ## Licence
 
-The core is GPL-3.0, like the rest of the firmware. The dependencies are permissive: ArduinoJson (MIT) and doctest (MIT, tests only).
+The core is GPL-3.0, like the rest of the firmware. The dependencies are permissive: ArduinoJson (MIT), ESPHome's libsodium port (ISC and MIT), ESPHome's noise-c (MIT), mlkem-native (Apache-2.0 OR ISC OR MIT) and doctest (MIT, tests only).

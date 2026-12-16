@@ -73,6 +73,8 @@ The handshake is `Noise_NNpsk0_25519_ChaChaPoly_SHA256`. The app is the initiato
 
 The pairing PSK is public. A pairing connection is encrypted, but not secret from someone who is on the network during the pairing window. See the residual risks under Pairing.
 
+Vectors: `docs/vectors/handshake.json`, with fixed ephemeral keys, made by snow.
+
 ## Frames
 
 Every handshake message and every transport message is sent as a u16 length, then that many bytes. The first handshake message goes from the app, the second from the box. After the handshake, each transport message is one encrypted frame.
@@ -270,7 +272,7 @@ key = HKDF-SHA256(
   L    = 32)
 ```
 
-`h` is the Noise handshake hash of the pairing connection. In the Rust crate `snow` that is `get_handshake_hash()`. In noise-c it is `noise_handshakestate_get_handshake_hash()`, called before the split. ESPHome keeps the handshake state as a protected member, so the box code reads it in a subclass.
+`h` is the Noise handshake hash of the pairing connection. In the Rust crate `snow` that is `get_handshake_hash()`. In noise-c it is `noise_handshakestate_get_handshake_hash()`, called before the split. The box core uses noise-c directly.
 
 To read the key, an attacker has to break both X25519 and ML-KEM. Later connections use this key as the Noise PSK, so recorded sessions stay safe if X25519 falls.
 
