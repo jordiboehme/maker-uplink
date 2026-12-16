@@ -13,7 +13,11 @@ namespace {
 
 Persisted load(Store &store) {
   Persisted p;
-  if (!store.load(p)) p = Persisted{};
+  if (!store.load(p)) {
+    // Keys may be half loaded: wipe them before they go.
+    for (StoredKey &k : p.keys) sodium_memzero(k.key.data(), k.key.size());
+    p = Persisted{};
+  }
   return p;
 }
 
@@ -231,7 +235,7 @@ void Core::on_hold(Session &s, const ParsedRequest &p, uint64_t now_ms) {
   if (outcome == Hold::Outcome::TookOver) waiting_.reset();
   // Connections that held for another holder_id hold nothing now.
   for (const auto &other : sessions_) {
-    if (other->held_by != p.holder_id) other->held_by.clear();
+    if (other->held_by != p.holder_id) other->held_by.reset();
   }
   s.held_by = p.holder_id;
   if (changed) save();
@@ -247,7 +251,7 @@ void Core::on_release(Session &s, const ParsedRequest &p, uint64_t now_ms) {
   }
   if (changed) {
     waiting_.reset();
-    for (const auto &other : sessions_) other->held_by.clear();
+    for (const auto &other : sessions_) other->held_by.reset();
     save();
     refresh_presence(now_ms);
   }
@@ -388,7 +392,7 @@ size_t Core::admitted_count() const {
 }
 
 bool Core::is_holder(const Session &s) const {
-  return !s.closed() && !s.held_by.empty() && hold_.is_holder(s.held_by);
+  return !s.closed() && s.held_by && hold_.is_holder(*s.held_by);
 }
 
 void Core::refresh_presence(uint64_t now_ms) {

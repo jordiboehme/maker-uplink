@@ -26,6 +26,11 @@ constexpr uint8_t kKindData = 0x02;
 // A data frame carries at most this many bytes (65519 minus the kind byte).
 constexpr size_t kMaxDataBytes = kMaxNoisePlaintext - 1;
 
+// At most this many bytes wait in a connection's output. A message that would
+// go past it closes the connection: the app does not read, and the box must
+// not run out of memory for it.
+constexpr size_t kMaxQueuedOutputBytes = 256 * 1024;
+
 // The box closes a connection after this long without a whole frame from the
 // app (the intro counts as one).
 constexpr uint64_t kIdleCloseMs = 30000;
@@ -74,6 +79,7 @@ class Session {
   enum class Phase { Intro, Handshake, Open, Closed };
 
   Session(ConnId id, uint64_t now_ms) : id_(id), last_frame_ms_(now_ms) {}
+  ~Session() { close(); }
   Session(const Session &) = delete;
   Session &operator=(const Session &) = delete;
 
@@ -97,9 +103,8 @@ class Session {
 
   // The core's data about this connection.
   bool pairing = false;
-  // The holder_id of the hold that worked on this connection; empty when it
-  // holds nothing.
-  std::string held_by;
+  // The holder_id of the hold that worked on this connection, if any.
+  std::optional<std::string> held_by;
   // A chunk whose data frames are still being read, and how many are left.
   std::optional<ParsedRequest> pending_chunk;
   uint64_t data_frames_left = 0;
@@ -110,8 +115,10 @@ class Session {
 
   void accept_intro(const IntroResult &intro, uint64_t now_ms, SessionHost &host);
   void handshake(std::span<const uint8_t> message, uint64_t now_ms, SessionHost &host);
-  void queue(std::span<const uint8_t> bytes);
-  void queue_frame(std::span<const uint8_t> frame);
+  // False (and the session is closed) when the bytes would pass
+  // kMaxQueuedOutputBytes. A frame is queued whole or not at all.
+  bool queue(std::span<const uint8_t> bytes);
+  bool queue_frame(std::span<const uint8_t> frame);
 
   ConnId id_;
   Phase phase_ = Phase::Intro;

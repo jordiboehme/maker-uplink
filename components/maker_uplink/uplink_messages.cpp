@@ -105,12 +105,14 @@ bool read_fields(JsonObjectConst o, ParsedRequest &p) {
       // kem and ek may be missing: the core answers `kem` for that.
       return read_string(o, "app_name", p.app_name, true) && read_string(o, "kem", p.kem, false) &&
              read_string(o, "ek", p.ek, false, kMaxEkBytes);
+    // An empty holder_id is no holder: refused.
     case RequestType::Hold:
       return read_string(o, "job_id", p.job_id, true) && read_string(o, "job_name", p.job_name, true) &&
              read_string(o, "holder_id", p.holder_id, true) &&
-             read_string(o, "holder_name", p.holder_name, true) && read_bool(o, "take_over", p.take_over);
+             read_string(o, "holder_name", p.holder_name, true) && read_bool(o, "take_over", p.take_over) && !p.holder_id.empty();
     case RequestType::Release:
-      return read_string(o, "job_id", p.job_id, true) && read_string(o, "holder_id", p.holder_id, true);
+      return read_string(o, "job_id", p.job_id, true) && read_string(o, "holder_id", p.holder_id, true) &&
+             !p.holder_id.empty();
     case RequestType::Upload:
       return read_string(o, "run_id", p.run_id, true) && read_string(o, "name", p.name, true) &&
              read_string(o, "kind", p.kind, true) && read_uint(o, "size", p.size) &&

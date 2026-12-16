@@ -128,6 +128,10 @@ class TestApp {
 
   bool closed() const;
   void disconnect();
+  // Stop taking the box's output, like an app that never reads its socket.
+  void stop_reading() { stop_reading_ = true; }
+  // Take at most this many bytes of output per read (0: all of it).
+  void set_read_step(size_t bytes) { read_step_ = bytes; }
   void advance(uint64_t ms) { box_.advance(ms); }
 
  private:
@@ -142,6 +146,8 @@ class TestApp {
   TestBox &box_;
   core::ConnId id_ = 0;
   bool raw_ = false;
+  bool stop_reading_ = false;
+  size_t read_step_ = 0;
   bool disconnected_ = false;
   Phase phase_ = Phase::Intro;
   int status_ = -1;

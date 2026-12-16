@@ -184,9 +184,17 @@ void TestApp::disconnect() {
 }
 
 void TestApp::pump() {
-  if (disconnected_ || raw_) return;
-  uint8_t buf[4096];
-  for (size_t n; (n = box_.core().take_output(id_, buf, sizeof(buf))) > 0;) inbox_.insert(inbox_.end(), buf, buf + n);
+  if (disconnected_ || raw_ || stop_reading_) return;
+  if (read_step_ > 0) {
+    std::vector<uint8_t> buf(read_step_);
+    const size_t n = box_.core().take_output(id_, buf.data(), buf.size());
+    inbox_.insert(inbox_.end(), buf.begin(), buf.begin() + n);
+  } else {
+    uint8_t buf[4096];
+    for (size_t n; (n = box_.core().take_output(id_, buf, sizeof(buf))) > 0;) {
+      inbox_.insert(inbox_.end(), buf, buf + n);
+    }
+  }
 
   size_t pos = 0;
   for (;;) {

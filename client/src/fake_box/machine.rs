@@ -758,6 +758,9 @@ impl Machine {
                 "Hold needs job_id, job_name, holder_id and holder_name.",
             );
         };
+        if holder_id.is_empty() {
+            return error(req, "bad_request", "The holder_id is empty.");
+        }
         let take_over = msg.get("take_over").and_then(Value::as_bool) == Some(true);
         self.track_away(now);
         if self
@@ -789,7 +792,7 @@ impl Machine {
     }
 
     fn release(&mut self, req: u64, msg: &Value) -> Value {
-        let Some(holder_id) = str_field(msg, "holder_id") else {
+        let Some(holder_id) = str_field(msg, "holder_id").filter(|h| !h.is_empty()) else {
             return error(req, "bad_request", "Release needs holder_id.");
         };
         match &self.holder {

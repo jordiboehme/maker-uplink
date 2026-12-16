@@ -302,6 +302,17 @@ TEST_CASE("hold_fields_too_long_get_bad_request") {
   CHECK(box.store.saves == 0);
 }
 
+TEST_CASE("empty_holder_id_gets_bad_request") {
+  TestBox box;
+  TestApp a(box, test_key(1));
+  check_code(a.request(hold_json("")), "bad_request");
+  CHECK(box.store.saves == 0);
+  CHECK(a.request(R"({"type":"state"})")["state"]["holder"].isNull());
+  CHECK(a.request(hold_json("h1"))["type"] == "ok");
+  check_code(a.request(R"({"type":"release","job_id":"job-1","holder_id":""})"), "bad_request");
+  CHECK(box.store.data.hold.has_value());
+}
+
 TEST_CASE("largest_hold_and_wait_still_fit_in_one_frame") {
   // Control characters take 6 bytes each in JSON (\u0001), the worst case.
   std::string text;

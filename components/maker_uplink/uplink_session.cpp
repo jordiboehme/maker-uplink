@@ -3,9 +3,14 @@
 #include <sodium.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 namespace maker_uplink::core {
+
+namespace {
+constexpr size_t kCompactAfterBytes = 16 * 1024;
+}
 
 bool StatePushGate::should_push(const StateView &view, uint64_t now_ms) {
   if (last_ && *last_ == view) return false;
@@ -86,7 +91,7 @@ void Session::handshake(std::span<const uint8_t> message, uint64_t now_ms, Sessi
     close();
     return;
   }
-  queue_frame(cipher_);
+  if (!queue_frame(cipher_)) return;
   if (!noise_->split()) {
     close();
     return;
@@ -107,13 +112,25 @@ void Session::send_json(std::string_view json) {
   queue_frame(cipher_);
 }
 
-void Session::queue(std::span<const uint8_t> bytes) { out_.insert(out_.end(), bytes.begin(), bytes.end()); }
+bool Session::queue(std::span<const uint8_t> bytes) {
+  if (bytes.size() > kMaxQueuedOutputBytes - (out_.size() - out_pos_)) {
+    close();
+    return false;
+  }
+  out_.insert(out_.end(), bytes.begin(), bytes.end());
+  return true;
+}
 
-void Session::queue_frame(std::span<const uint8_t> frame) {
+bool Session::queue_frame(std::span<const uint8_t> frame) {
+  if (frame.size() + 2 > kMaxQueuedOutputBytes - (out_.size() - out_pos_)) {
+    close();
+    return false;
+  }
   // Noise keeps every message at most 65535 bytes, so the length fits.
   const uint8_t head[2] = {static_cast<uint8_t>(frame.size() >> 8), static_cast<uint8_t>(frame.size() & 0xff)};
-  queue(head);
-  queue(frame);
+  out_.insert(out_.end(), head, head + 2);
+  out_.insert(out_.end(), frame.begin(), frame.end());
+  return true;
 }
 
 size_t Session::take_output(uint8_t *out, size_t cap) {
@@ -122,6 +139,10 @@ size_t Session::take_output(uint8_t *out, size_t cap) {
   out_pos_ += n;
   if (out_pos_ == out_.size()) {
     out_.clear();
+    out_pos_ = 0;
+  } else if (out_pos_ >= kCompactAfterBytes || out_pos_ * 2 >= out_.size()) {
+    // Drop the part that was taken, so the buffer does not grow with it.
+    out_.erase(out_.begin(), out_.begin() + static_cast<std::ptrdiff_t>(out_pos_));
     out_pos_ = 0;
   }
   return n;

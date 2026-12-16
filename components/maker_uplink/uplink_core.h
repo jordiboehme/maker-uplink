@@ -18,9 +18,13 @@
 // few milliseconds while a run streams, at least every second otherwise): it
 // closes idle connections and sends held-back state pushes.
 //
-// MEMORY: each admitted connection has a 64 KiB frame buffer, and its receive
-// buffer grows to one frame (64 KiB). Plan for about 130 KiB per connection, at
-// most kMaxConnections of them. Sessions live on the heap.
+// MEMORY: sessions live on the heap. Each admitted connection has a 64 KiB
+// frame buffer, a receive buffer of up to one frame (64 KiB), a send plaintext
+// and a send ciphertext of up to one message each (64 KiB each at most; a
+// state is under 45 KiB), and an output queue of at most kMaxQueuedOutputBytes
+// (256 KiB; full only while the app does not read). So one connection takes at
+// most 512 KiB, and kMaxConnections of them at most 2 MiB. The JSON of one
+// request takes at most kJsonMemoryBytes while it is read.
 #pragma once
 
 #include <array>

@@ -1659,3 +1659,24 @@ fn pair_with_tells_when_to_press() {
     assert_eq!(waits, 1);
     assert!(fb.keys().iter().any(|k| k.key_id == key.key_id));
 }
+
+#[test]
+fn empty_holder_id_gets_bad_request() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    assert_eq!(
+        code(hold(&conn, "", "Desk").unwrap_err()),
+        ErrorCode::BadRequest
+    );
+    hold(&conn, "h1", "Desk").unwrap();
+    let err = conn
+        .request(
+            Request::Release {
+                job_id: "job-h1".into(),
+                holder_id: String::new(),
+            },
+            T,
+        )
+        .unwrap_err();
+    assert_eq!(code(err), ErrorCode::BadRequest);
+}

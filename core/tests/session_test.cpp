@@ -537,6 +537,44 @@ TEST_CASE("pushes_held_back_during_a_chunk_go_out_after_its_answer") {
   CHECK(pushes[0]["holder"]["job_id"] == "job-1");
 }
 
+TEST_CASE("app_that_never_reads_is_closed_past_256_kib") {
+  TestBox box;
+  TestApp app(box, test_key(1));
+  TestApp other(box, test_key(2));
+  app.stop_reading();
+  // State pushes caused by another app pile up too.
+  CHECK(other.request(hold_json("h2"))["type"] == "ok");
+  int sent = 0;
+  while (!app.closed() && sent < 5000) {
+    app.send_json(R"({"type":"state","req":1})");
+    sent++;
+  }
+  CHECK(app.closed());
+  CHECK(sent > 500);
+  // What waits for the app never passed 256 KiB.
+  size_t queued = 0;
+  uint8_t buf[4096];
+  for (size_t n; (n = box.core().take_output(app.id(), buf, sizeof(buf))) > 0;) queued += n;
+  CHECK(queued <= kMaxQueuedOutputBytes);
+  CHECK(queued > kMaxQueuedOutputBytes - 2000);
+  CHECK(!other.closed());
+}
+
+TEST_CASE("partial_drain_keeps_the_output_order") {
+  TestBox box;
+  TestApp app(box, test_key(1));
+  app.set_read_step(100);
+  for (int i = 1; i <= 60; i++) app.send_json(R"({"type":"state","req":)" + std::to_string(i) + "}");
+  std::vector<uint32_t> reqs;
+  for (int i = 0; i < 100000 && reqs.size() < 60; i++) {
+    for (const JsonDocument &a : app.answers()) reqs.push_back(a["req"].as<uint32_t>());
+  }
+  REQUIRE(reqs.size() == 60);
+  for (uint32_t i = 0; i < 60; i++) CHECK(reqs[i] == i + 1);
+  CHECK(!app.garbled());
+  CHECK(!app.closed());
+}
+
 TEST_CASE("snapshot_counts_keys_and_connections") {
   TestBox box;
   const Snapshot s = box.core().snapshot();
