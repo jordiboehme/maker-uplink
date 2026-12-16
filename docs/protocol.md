@@ -59,6 +59,8 @@ Status:
 
 On any status but 0 the box closes the connection. With status 1 the app can read the box's versions and tell the person which side to update.
 
+The box closes the connection without an answer when the app intro is not valid: the magic is not `MKUP`, n is 0 or above 8, or the versions are not strictly ascending (each one higher than the one before, so no version twice).
+
 Vectors: `docs/vectors/intro.json`.
 
 ## Noise
@@ -84,6 +86,14 @@ The transport plaintext starts with a kind byte:
 
 The plaintext is at most 65519 bytes, so a data frame carries at most 65518 data bytes. (The Noise limit is 65535 bytes per message; 16 bytes are the authentication tag.)
 
+Data frames come only right after a `chunk` request. The rules:
+
+- A `chunk` with `packed_size` p is followed by exactly `ceil(p / 65518)` data frames.
+- Every data frame is full (65518 data bytes), except the last, which holds the rest. So no data frame is empty. The app never sends an empty data frame.
+- The box counts frames, not bytes. It always reads all of them before it answers, whatever the answer is (`chunk_check`, `state`, `bad_request` or any other). So the stream stays in step.
+- A frame with the wrong size makes the chunk fail its check (`chunk_check`).
+- A JSON frame where a data frame must come, or a data frame that does not follow a `chunk`, ends the connection.
+
 Vectors: `docs/vectors/frames.json`. A frame there lists the payload and the plaintext (kind byte plus payload). The encryption is not in the vectors, because it depends on the keys of a live handshake.
 
 ## Requests and answers
@@ -101,7 +111,7 @@ Unknown fields are ignored on both sides. The `message` text is for people. Code
 
 ## Keepalive
 
-The app sends a request at least every 10 s. When it has nothing else to send, it sends `state`. The box closes a connection after 30 s without a frame from the app. The app treats a connection as dead after 30 s without a frame from the box. `state` works on every connection, also on a pairing connection.
+The app sends a request at least every 10 s. When it has nothing else to send, it sends `state`. The box closes a connection after 30 s without a frame from the app. The app treats a connection as dead after 30 s without a frame from the box. While the app writes a chunk, the box sends nothing until it has read all of it, and the app cannot send `state` in the middle of the data frames. So the app counts the 30 s from the later of the last frame from the box and the moment its last data frame went out. Other writes (a keepalive `state`, for example) do not count, because a short write goes into the socket buffer even when the box is gone. `state` works on every connection, also on a pairing connection.
 
 ## Messages
 
@@ -153,14 +163,24 @@ The key itself never travels.
 - **`pair`** `{"app_name","kem":"ML-KEM-1024","ek":<base64 of the app's fresh ML-KEM encapsulation key>}`. Only on a pairing connection. Answer ok, then the pairing pushes. A missing or unknown `kem`, or an `ek` that fails the FIPS 203 encapsulation key check, gets `kem`. There is no pairing without ML-KEM. A second `pair` while one waits for the press gets `state`. `pair` on a keyed connection gets `bad_request`. The pairing window is 2 minutes from the long press. The window closes after a pairing worked. The box keeps up to 8 keys. A 9th pairing gets `pair_failed` with `full` at once.
 - On a pairing connection every request except `state` and `pair` gets `bad_request`.
 - **`unpair`**: answer ok. The box deletes the key of this connection and closes it.
-- **`hold`** `{"job_id","job_name","holder_id","holder_name"}`: answer ok, or `busy` with a `holder` field. `holder_id` is random per running app (per process). The same `holder_id` may hold again after a reconnect.
+- **`hold`** `{"job_id","job_name","holder_id","holder_name","take_over":bool}`: answer ok, or `busy`. `holder_id` is random per running app (per process). The same `holder_id` may hold again after a reconnect. `take_over` is optional and false when it is missing. With `true` the app takes the box from another holder; see Holding for when the box allows that.
+- A `busy` answer (to `hold`, `upload` and so on) has two more fields: `holder` `{"job_id","job_name","holder_name"}`, and `away_s`: the seconds since the holder last had a connection that held the box, or null while it has one. An app shows them to the person, and warns that material may still be on the mat.
 - **`release`** `{"job_id","holder_id"}`: answer ok, or `not_holder`.
 - **`upload`** `{"run_id","name","kind":"stream","size","sha256","chunks"}`: answer ok. Needs the hold and the state `idle` or `done`. When another app holds the box, the answer is `busy` with `holder`. When nobody holds it, the answer is `not_holder`. A `kind` other than `stream` gets `kind`. `size` and `sha256` are of the whole raw run. A run id that was started before gets `state`; each run needs a new id. In `done` an upload starts loading again.
-- **`chunk`** `{"run_id","index","size","packed_size","sha256"}`, followed by `ceil(packed_size / 65518)` data frames (kind `0x02`) that together hold the packed bytes. The box answers after it checked the chunk: ok, or `chunk_check`. When the check fails before the start, the run is dropped and the state is `idle` with the reason `chunk_check`. When it fails after the start, the run is `failed` with that reason. An index that is already stored or sent gets ok with `"duplicate":true`, and the data is discarded. An index that is not `chunk_next` gets `state`. A chunk that comes while both slots are full gets `state`; the app waits for `want`.
+- **`chunk`** `{"run_id","index","size","packed_size","sha256"}`, followed by `ceil(packed_size / 65518)` data frames (kind `0x02`) that together hold the packed bytes (see Frames). The box reads all the frames first. Then it answers in this order:
+  1. A missing field gets `bad_request`. A `run_id` that is not the box's run gets `unknown_run`.
+  2. An index at or past `chunks` (from `upload`) gets `bad_request`.
+  3. An index that is already stored or sent gets ok with `"duplicate":true`, and the data is discarded.
+  4. A run that is over, or that waits to fail after a bad chunk, gets `state`.
+  5. An index that is not `chunk_next` gets `state`.
+  6. A chunk that comes while both slots are full gets `state`; the app waits for `want`.
+  7. The chunk check (see Chunks). It answers ok, or `chunk_check`.
+
+  When the check fails before the start, the run is dropped and the state is `idle` with the reason `chunk_check`. When it fails after the start, the run fails at the chunk boundary before the bad chunk: the chunk that is being sent (it was checked) finishes, nothing after it is sent, not even `H`, and the run is `failed` with the reason `chunk_check`. A stalled run fails at once. A paused run stays paused; after `resume` it finishes its chunk and fails. From the bad chunk on, `chunk_next` is null, the box sends no `want` for this run and every further `chunk` of it gets `state`.
 - **`start`**, **`pause`**, **`resume`**, **`stop`**, each with `{"run_id"}`: answer ok. Repeating one on the same run has no second effect and still answers ok. `start` needs the state `loaded`. A run id can be started once. Only the holder may start and resume; any other app gets `state`. Any app may pause and stop. `pause` works in `running` and `stalled`. `stop` on a loaded run that was not started drops it: the state is `idle` with the reason `stopped`. When the box has no run, these get `state`. A `run_id` that is not the box's run gets `unknown_run`. The same holds for `reset_done` and `machine_stopped`.
 - **`reset_done`** `{"run_id"}`: the person reset the plotter with its own button. Allowed in `failed` or `stopped`, and only after the box saw the plotter disconnect and connect again since the run ended. Then the state is `idle`. Otherwise the answer is `state`. Any connection may send it, no hold needed. A repeat of a reset that worked answers ok and has no second effect, until the next upload. In any other `idle` the answer is `state`.
 - **`machine_stopped`** `{"run_id"}`: the person says the plotter stopped moving. In `sent` the state becomes `done`. Elsewhere the answer is `state`. Any connection may send it, no hold needed. A repeat answers ok and has no second effect.
-- **`waiting`** `{"wait_id":str|null,"job","step","actions":[str]}`: sets or clears what the person should do next. Holder only: any other connection gets `not_holder`.
+- **`waiting`** `{"wait_id":str|null,"job","step","actions":[str]}`: sets or clears what the person should do next. With `wait_id` null and `actions` empty it clears the wait: `waiting` in `state` is null. Anything else replaces the wait that was set. Holder only: any other connection gets `not_holder`. A new wait starts the button's dead time (see Holding).
 - **`update`** `{"action":"check"|"install"}`: answer ok with `{"available":str|null}`. `install` during `loaded`, `running`, `stalled`, `paused` or `sent` gets `update`.
 
 ## States
@@ -182,7 +202,8 @@ The state names are `no_machine` (nothing plugged in), `idle`, `loaded`, `runnin
 | no_machine | plotter plugged in | idle |
 | running | next chunk not there at a chunk boundary | stalled |
 | stalled | the chunk arrived and was checked | running |
-| running, stalled | a chunk or the whole run fails its check | failed: nothing more is sent |
+| running, stalled, paused | a chunk fails its check | failed at the chunk boundary before the bad chunk: the chunk that is being sent finishes, nothing after it is sent, not even `H`. Stalled fails at once. Paused stays paused until `resume`, then finishes its chunk and fails |
+| running, stalled, paused | the whole run fails its check (`run_check`, when the last chunk arrives) | failed at once, like a write error: nothing more is sent |
 | running | last command accepted | sent |
 | sent | plotter ready, or `machine_stopped` (the person says it stopped) | done |
 | failed, stopped | the box saw the plotter disconnect and connect again, and then `reset_done` (the person confirmed in the app that they reset it with its own button) | idle |
@@ -207,6 +228,20 @@ How to cut a run:
 4. Compress each chunk on its own as raw deflate (RFC 1951, no zlib header). The box can then unpack a chunk without the one before.
 5. The chunk `sha256` is of the raw (unpacked) bytes. The run `size` and `sha256` (in `upload`) are of the whole raw run.
 
+### The chunk check
+
+Before any byte of a chunk reaches the plotter, the box checks it. A chunk fails its check (`chunk_check`) when any of these is not true:
+
+1. `packed_size` is at most `slot_bytes`, and `size` is above 0 and at most `chunk_max_bytes`.
+2. The data frames follow the frame rules (see Frames) and hold exactly `packed_size` bytes.
+3. The packed bytes unpack as raw deflate to exactly `size` bytes. The box stops unpacking after `size` bytes, so a chunk cannot make it unpack more.
+4. The SHA-256 of the raw bytes is `sha256`.
+5. The raw bytes are whole commands by the framing rule. A chunk that ends inside a command fails.
+6. Every command is on the driver's allow-list. The list belongs to the driver. For `silhouette-gpgl` it never has a command that starts with `FB` or `TB72`: both change the plotter's calibration for good. The list itself follows FlatCraft's GPGL facts (`docs/protocol/driving.md` and `docs/protocol/gpgl.md`, section "Safety allowlist", in the FlatCraft repository).
+7. For `silhouette-gpgl`: the last chunk of the run ends with `H` and ETX.
+
+The `test` driver has no allow-list and no `H` rule: it refuses only chunks that fail points 1 to 5. The fake box in the client crate checks points 1 to 5 for every driver. For `silhouette-gpgl` it checks only the `FB` and `TB72` part of point 6, and point 7.
+
 Vectors: `docs/vectors/chunks.json`. `boundaries` are byte offsets into the run, end exclusive. The vectors give the raw bytes and their hashes. They do not give compressed bytes, because different deflate encoders give different bytes.
 
 ## Loading and streaming
@@ -215,7 +250,7 @@ A run is `loaded` when chunks 0 to `min(2, chunks) - 1` have arrived and were ch
 
 With 3 or more chunks the run is streamed. After `start` the box sends `want` for each free slot. When the box reaches the end of a slot and the next chunk is missing, the state is `stalled` until it arrives. There is no timeout. The plotter just waits. Stop always works.
 
-The last chunk must end with `H` and ETX for the driver `silhouette-gpgl`. The box checks the whole-run hash when the last chunk arrives. A mismatch fails the run with the code `run_check`. For a streamed run that can be after the knife has moved. The chunk hashes have already caught a broken chunk before it was sent.
+The last chunk must end with `H` and ETX for the driver `silhouette-gpgl` (see The chunk check). The box checks the whole-run hash when the last chunk arrives. A mismatch fails the run with the code `run_check`. For a streamed run that can be after the knife has moved. The chunk hashes have already caught a broken chunk before it was sent.
 
 ## Pairing
 
@@ -239,7 +274,7 @@ key = HKDF-SHA256(
 
 To read the key, an attacker has to break both X25519 and ML-KEM. Later connections use this key as the Noise PSK, so recorded sessions stay safe if X25519 falls.
 
-The app's `pair` call returns only after a keyed connection with the new key worked.
+The app's `pair` call returns only after a keyed connection with the new key worked. When that check connection fails, the box may have stored the key anyway. The app cannot send `unpair` for it, because no connection with that key works. The key then stays on the box and uses one of its 8 places, until the person removes all keys with a 15 s press on the box.
 
 Vector: `docs/vectors/pairing.json`. It has fixed seeds, so every implementation must give the same `ek`, `ct`, `ss` and `key`.
 
@@ -253,11 +288,18 @@ Vector: `docs/vectors/pairing.json`. It has fixed seeds, so every implementation
 
 A job holds the box from its first run to its last. Other paired apps see `busy` with the job's name. They may pause and stop, but not start or resume. The holder sends `release` at the end of the job.
 
-The hold belongs to the `holder_id`, not to a connection. It lasts across a disconnect until `release`, or until it expires (see below). A new connection sends `hold` again with the same `holder_id`; the box accepts it while the hold is still that `holder_id`'s. Until then, on that connection, `start` and `resume` get `state`, `upload` gets `busy`, `waiting` gets `not_holder`, and events do not come. `chunk`, `state`, `pause`, `stop`, `reset_done` and `machine_stopped` need no hold.
+The hold belongs to the `holder_id`, not to a connection. It lasts across a disconnect until `release`, or until another app takes it over (see below). A hold never ends by itself. A new connection sends `hold` again with the same `holder_id`; the box accepts it while the hold is still that `holder_id`'s. Until then, on that connection, `start` and `resume` get `state`, `upload` gets `busy`, `waiting` gets `not_holder`, and events do not come. `chunk`, `state`, `pause`, `stop`, `reset_done` and `machine_stopped` need no hold.
 
-A hold ends by itself when no connection has held it for 120 s and no run is active (the state is not `loaded`, `running`, `stalled`, `paused` or `sent`). The box then sends `state` with `holder` null. This frees the box when an app was killed or lost its network and never sent `release`.
+An app that was killed or lost its network may never send `release`. Then another app may take the box over: it sends `hold` with `"take_over":true`. The box allows that only when both are true:
+
+- The holder has had no connection that holds the box for 30 minutes. A connection holds the box after its `hold` worked, until it closes.
+- No run is active: the state is not `loaded`, `running`, `stalled`, `paused` or `sent`.
+
+Before that time, or while a run is active, `take_over` gets `busy`, like a `hold` without it. Every `busy` answer has `holder` and `away_s` (see `hold`), so the app can tell the person who holds the box and for how long it was away, and warn that material may still be on the mat. After a take-over, the new app is the holder, the wait (`waiting`) is cleared, and the old holder gets `busy` when it comes back.
 
 A short press on the box does one thing, in this order: it confirms a pairing that waits for it; else it pauses a running or stalled run; else it sends `event` to the holder when a wait with a `wait_id` is set. Otherwise it does nothing.
+
+For the first second after a wait begins (a `waiting` that sets or replaces a wait), a press does nothing for that wait: it sends no `event`. So a late double press starts nothing. This is a rule of the box. The fake box in the client crate does not have it.
 
 The holder is one running app, not only one key. A window and a command-line tool can share a key, so `holder_id` (random per process) tells them apart. Only the holder gets button events.
 
