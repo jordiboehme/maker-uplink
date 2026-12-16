@@ -67,6 +67,28 @@ jobs:
           path: build/
           retention-days: 7
 
+  # The Rust client in client/ (MIT OR Apache-2.0).
+  client:
+    name: client
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the tree
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the toolchain from client/rust-toolchain.toml.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo install cargo-deny --locked --version 0.22.3
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --all-features
+      - run: cargo deny check licenses bans sources
+
   workflows:
     name: workflows
     timeout-minutes: 10

@@ -21,3 +21,6 @@ __pycache__/
 /AGENTS.md
 /docs/superpowers/
 /release/
+
+# Rust client
+/client/target/
