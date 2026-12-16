@@ -134,7 +134,7 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/core-release/_deps
-          key: core-deps-${{ hashFiles('core/cmake/deps.cmake') }}
+          key: core-deps-release-${{ hashFiles('core/cmake/deps.cmake') }}
       - name: Release build of the host box
         run: |
           cmake -S core -B build/core-release -G Ninja -DCMAKE_BUILD_TYPE=Release

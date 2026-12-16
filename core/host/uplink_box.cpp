@@ -40,7 +40,12 @@ namespace {
 using namespace maker_uplink::core;
 
 constexpr int kRcvBuf = 65536;                // protocol.md Keepalive: the receive window is at most 64 KiB
-constexpr size_t kOutputChunk = 65536;        // bytes taken from the core at once
+// The host keeps at most this much that the core already gave away. The rest
+// stays in the core's own queue, which has the cap (256 KiB) that closes an app
+// that does not read.
+constexpr size_t kOutputChunk = 4096;
+constexpr int kSndBuf = 16384;
+constexpr size_t kMaxStateFileBytes = 1024 * 1024;
 constexpr uint64_t kLingerMs = 1000;          // how long a closed socket is drained
 
 // Random ------------------------------------------------------------------------
@@ -235,13 +240,25 @@ class FileStore final : public Store {
     out = Persisted{};
     if (dir_.empty()) return true;
     FILE *f = std::fopen(path().c_str(), "rb");
-    if (f == nullptr) return true;
+    if (f == nullptr) {
+      if (errno == ENOENT) return true;
+      std::fprintf(stderr, "uplink-box: cannot read the state file: %s\n", std::strerror(errno));
+      return false;
+    }
     std::vector<uint8_t> file;
     uint8_t buf[4096];
     size_t n;
-    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) file.insert(file.end(), buf, buf + n);
+    bool too_big = false;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) {
+      file.insert(file.end(), buf, buf + n);
+      if (file.size() > kMaxStateFileBytes) {
+        too_big = true;
+        break;
+      }
+    }
+    const bool read_error = std::ferror(f) != 0;
     std::fclose(f);
-    if (parse(file, out)) return true;
+    if (!too_big && !read_error && parse(file, out)) return true;
     out = Persisted{};
     std::fprintf(stderr, "uplink-box: state file is damaged, starting empty\n");
     return false;
@@ -392,6 +409,10 @@ class Box {
       set_nonblocking(fd);
       const int one = 1;
       ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+      // A small send buffer, like the device's: an app that does not read
+      // fills it soon, and then the core's queue (with its cap) takes over.
+      const int snd = kSndBuf;
+      ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof snd);
       conns_.push_back(Conn{fd, core_.on_connect(now_ms()), {}, 0});
     }
   }
@@ -426,6 +447,8 @@ class Box {
       const ssize_t n = ::send(c.fd, c.pending.data() + c.pending_off, c.pending.size() - c.pending_off, 0);
       if (n > 0) {
         c.pending_off += static_cast<size_t>(n);
+        // A short send means the socket is full: take no more from the core.
+        if (c.pending_off < c.pending.size()) return true;
         continue;
       }
       if (n < 0 && errno == EINTR) continue;

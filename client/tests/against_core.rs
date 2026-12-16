@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use maker_uplink_client::chunks::{Framing, prepare_run};
 use maker_uplink_client::messages::{BoxMsg, ErrorCode, Request, State, StateMsg};
+use maker_uplink_client::wire::IntroStatus;
 use maker_uplink_client::{
     ClientError, Connection, Credentials, PairedKey, RunSender, RunSpec, pair_with,
 };
@@ -452,4 +453,132 @@ fn unplug_and_reset_done() {
     conn.request(reset(), T).unwrap();
     assert_eq!(bx.state(), "idle");
     assert_eq!(state_of(&conn).state, State::Idle);
+}
+
+#[test]
+fn a_damaged_state_file_comes_back_empty_and_unpaired() {
+    let bin = need_box!();
+    let dir = StateDir::new();
+    let mut bx = BoxProc::start(&bin, &dir, 200_000);
+    let key = pair_app(&mut bx, "Test app");
+    open(&bx, &key).0.close();
+    bx.send("q");
+    let _ = bx.child.wait();
+    let file = dir.path().join("state.bin");
+    assert!(file.exists());
+    // A half file, as if the write had been cut.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(10)
+        .unwrap();
+
+    let bx = BoxProc::start(&bin, &dir, 200_000);
+    assert_eq!(
+        Connection::open(bx.addr, &Credentials::Key(key), T).unwrap_err(),
+        ClientError::Refused(IntroStatus::UnknownKey)
+    );
+}
+
+/// An app that opens a keyed connection by hand and then never reads.
+fn deaf_connection(addr: SocketAddr, key: &PairedKey) -> std::net::TcpStream {
+    use maker_uplink_client::conn::NOISE_PARAMS;
+    use maker_uplink_client::wire::{AppIntro, BoxIntro, VERSIONS, read_frame, write_frame};
+    use std::io::Read;
+
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    // A small window, so the box cannot park its answers in our kernel.
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.connect(&addr.into()).unwrap();
+    let mut stream: std::net::TcpStream = socket.into();
+    stream.set_read_timeout(Some(T)).unwrap();
+    stream.set_write_timeout(Some(T)).unwrap();
+    let app_intro = AppIntro {
+        versions: VERSIONS.to_vec(),
+        key_id: key.key_id,
+    }
+    .encode();
+    stream.write_all(&app_intro).unwrap();
+    let mut head = [0u8; 7];
+    stream.read_exact(&mut head).unwrap();
+    let mut box_intro = head.to_vec();
+    box_intro.resize(7 + usize::from(head[6]), 0);
+    stream.read_exact(&mut box_intro[7..]).unwrap();
+    assert_eq!(
+        BoxIntro::decode(&box_intro).unwrap().status,
+        maker_uplink_client::wire::IntroStatus::Ok
+    );
+    let mut prologue = b"maker-uplink/1".to_vec();
+    prologue.extend_from_slice(&app_intro);
+    prologue.extend_from_slice(&box_intro);
+    let mut hs = snow::Builder::new(NOISE_PARAMS.parse().unwrap())
+        .psk(0, &key.key)
+        .unwrap()
+        .prologue(&prologue)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut buf = vec![0u8; 65535];
+    let n = hs.write_message(&[], &mut buf).unwrap();
+    write_frame(&mut stream, &buf[..n]).unwrap();
+    let msg2 = read_frame(&mut stream).unwrap();
+    hs.read_message(&msg2, &mut buf).unwrap();
+    assert!(hs.is_handshake_finished());
+    let noise = hs.into_stateless_transport_mode().unwrap();
+    // The hello is the one frame we read. After it, nothing.
+    let hello = read_frame(&mut stream).unwrap();
+    noise.read_message(0, &hello, &mut buf).unwrap();
+
+    // Pipeline state requests as fast as the box reads them.
+    let mut frames = Vec::new();
+    for (nonce, req) in (0u64..).zip(1..=100_000u32) {
+        let json = serde_json::json!({"type": "state", "req": req});
+        let mut plain = vec![0x01];
+        plain.extend_from_slice(json.to_string().as_bytes());
+        let n = noise.write_message(nonce, &plain, &mut buf).unwrap();
+        frames.extend_from_slice(&(n as u16).to_be_bytes());
+        frames.extend_from_slice(&buf[..n]);
+        if frames.len() >= 32 * 1024 {
+            if stream.write_all(&frames).is_err() {
+                return stream;
+            }
+            frames.clear();
+        }
+    }
+    stream
+}
+
+#[test]
+fn an_app_that_never_reads_is_closed_and_others_go_on() {
+    let bin = need_box!();
+    let dir = StateDir::new();
+    let mut bx = BoxProc::start(&bin, &dir, 200_000);
+    let key_a = pair_app(&mut bx, "App A");
+    let key_b = pair_app(&mut bx, "App B");
+    let (other, _) = open(&bx, &key_b);
+    assert_eq!(state_of(&other).state, State::Idle);
+    let mut deaf = deaf_connection(bx.addr, &key_a);
+    // Now read what the box kept for us. It ends with the close, and it is
+    // far less than 100000 answers: the core stopped at its cap.
+    deaf.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut total = 0usize;
+    let mut buf = vec![0u8; 65536];
+    loop {
+        match std::io::Read::read(&mut deaf, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            // A reset also means the box closed the connection.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("the box did not close the connection: {e} (read {total} bytes)"),
+        }
+    }
+    eprintln!("the box kept {total} bytes for an app that never read");
+    assert!(total < 512 * 1024, "{total} bytes");
+    // The other app was never in the way, and the box still takes apps.
+    assert_eq!(state_of(&other).state, State::Idle);
+    let (again, _) = open(&bx, &key_a);
+    assert_eq!(state_of(&again).state, State::Idle);
+    assert_eq!(bx.state(), "idle");
 }
