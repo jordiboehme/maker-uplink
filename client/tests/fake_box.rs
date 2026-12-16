@@ -1475,3 +1475,36 @@ fn data_frames_must_be_full_except_the_last() {
     send_frames(&conn, "r2", &p.chunks[0], &[65518, 65518, 65518, last - 1]).unwrap();
     assert_eq!(fb.state().state, State::Loaded);
 }
+
+#[test]
+fn fb_or_tb72_in_a_chunk_is_refused() {
+    let silhouette = || FakeBoxConfig {
+        driver: "silhouette-gpgl",
+        ..config()
+    };
+    for bad in [&b"FB0,100\x03"[..], &b"TB72,0,1\x03"[..]] {
+        let fb = FakeBox::start(silhouette()).unwrap();
+        let conn = open(&fb);
+        let mut run = b"\x1b\x04M10,10\x03".to_vec();
+        run.extend_from_slice(bad);
+        run.extend_from_slice(b"D20,20\x03H\x03");
+        let p = prepare(&run, 8 * 1024 * 1024);
+        hold(&conn, "h1", "Desk").unwrap();
+        upload(&conn, "r1", &p).unwrap();
+        assert_eq!(
+            code(conn.send_chunk("r1", &p.chunks[0], T).unwrap_err()),
+            ErrorCode::ChunkCheck
+        );
+        let state = fb.state();
+        assert_eq!(state.state, State::Idle);
+        assert_eq!(state.reason.as_deref(), Some("chunk_check"));
+        assert!(fb.received().is_empty());
+    }
+    // Commands that only look alike are fine.
+    let fb = FakeBox::start(silhouette()).unwrap();
+    let conn = open(&fb);
+    let run = b"\x1b\x04FN0\x03TB50,0\x03FX10,1\x03M10,10\x03H\x03".to_vec();
+    let p = prepare(&run, 8 * 1024 * 1024);
+    load(&conn, "r1", &p);
+    assert_eq!(fb.state().state, State::Loaded);
+}

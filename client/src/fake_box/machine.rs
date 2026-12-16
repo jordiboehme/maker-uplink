@@ -881,8 +881,9 @@ impl Machine {
         Value::Object(m)
     }
 
-    /// Check a chunk: size limits, unpack, size, hash, whole commands. Gives
-    /// the raw bytes.
+    /// Check a chunk: size limits, unpack, size, hash, whole commands, and for
+    /// `silhouette-gpgl` no `FB` or `TB72` and `H` with ETX at the end of the
+    /// last chunk. Gives the raw bytes.
     fn check_chunk(
         &self,
         packed: &[u8],
@@ -897,9 +898,19 @@ impl Machine {
         if raw.len() as u64 != size || Sha256::digest(&raw).as_slice() != sha256 {
             return None;
         }
-        split_commands(Framing::Gpgl, &raw).ok()?;
-        if last && self.driver == "silhouette-gpgl" && !raw.ends_with(b"H\x03") {
-            return None;
+        let cmds = split_commands(Framing::Gpgl, &raw).ok()?;
+        if self.driver == "silhouette-gpgl" {
+            // The fake has only the forbidden part of the driver's list: `FB`
+            // and `TB72` change the calibration for good.
+            if cmds
+                .iter()
+                .any(|c| raw[c.clone()].starts_with(b"FB") || raw[c.clone()].starts_with(b"TB72"))
+            {
+                return None;
+            }
+            if last && !raw.ends_with(b"H\x03") {
+                return None;
+            }
         }
         Some(raw)
     }

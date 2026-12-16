@@ -68,8 +68,10 @@ pub struct FakeBoxConfig {
     /// The keys the box knows at the start.
     pub keys: Vec<PairedKey>,
     /// The driver name in `hello`: `test` or `silhouette-gpgl`. With
-    /// `silhouette-gpgl` the last chunk must end with `H` and ETX; the list of
-    /// allowed commands of the real driver is not checked.
+    /// `silhouette-gpgl` a chunk with a command that starts with `FB` or
+    /// `TB72` fails its check, and the last chunk must end with `H` and ETX.
+    /// The rest of the real driver's allow-list is not checked. The `test`
+    /// driver refuses only framing, size and hash problems.
     pub driver: &'static str,
     /// The box closes a connection after this long without a frame from the
     /// app. 30 s like the real box; shorter for tests.
