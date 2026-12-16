@@ -1,0 +1,121 @@
+[
+  {
+    "name": "three chunks, max 24 bytes",
+    "run_hex": "1b04464e30032131302c31034d3130302c32303003443330302c34303003443530302c36303003443730302c383030034d302c30034803",
+    "chunk_max_bytes": 24,
+    "boundaries": [
+      [
+        0,
+        21
+      ],
+      [
+        21,
+        39
+      ],
+      [
+        39,
+        55
+      ]
+    ],
+    "sha256s": [
+      "00cd7dbe8467bd5b7f86c395f0a9e0833b49b4d4b9b7503d1eb382cb7d4d767b",
+      "69335e5ded800f8433bb2ba029f489802128834e392b2deeac8be8baaae66e53",
+      "57fc6c374123ca9b638451a5daa68b2a0eb1d723ba414e1d3fcab28be68a3326"
+    ]
+  },
+  {
+    "name": "exact multiple: three chunks of exactly 10 bytes",
+    "run_hex": "4d312c310344322c320344332c330344342c340344352c35034d362c3603",
+    "chunk_max_bytes": 10,
+    "boundaries": [
+      [
+        0,
+        10
+      ],
+      [
+        10,
+        20
+      ],
+      [
+        20,
+        30
+      ]
+    ],
+    "sha256s": [
+      "98d53a7d2ccfd33d5a6623890e562f97ccd1f52d9ebd18fabbdca71afe949332",
+      "094ef533ec7c1312d5fc80b487b307ef902b154ed1399a4b9f0071c8124919a2",
+      "73978dc75b7ee4c2dcbb1cd8a07f42eb320c6338f1a224dc5249bbd865581f96"
+    ]
+  },
+  {
+    "name": "one command only, one chunk",
+    "run_hex": "4803",
+    "chunk_max_bytes": 100,
+    "boundaries": [
+      [
+        0,
+        2
+      ]
+    ],
+    "sha256s": [
+      "e290d2334af8e4504ae0e7e93edabcc4c7263997da354310d11c81ae47b991c1"
+    ]
+  },
+  {
+    "name": "two commands fit in one chunk",
+    "run_hex": "4d352c35034803",
+    "chunk_max_bytes": 100,
+    "boundaries": [
+      [
+        0,
+        7
+      ]
+    ],
+    "sha256s": [
+      "76a85597181ff070ce5d3cf526a1b9309b5d5135fc17875b7e1874cc9ab52737"
+    ]
+  },
+  {
+    "name": "ESC command at a chunk boundary, max 8 bytes",
+    "run_hex": "4d31302c3130031b041b054d312c31034803",
+    "chunk_max_bytes": 8,
+    "boundaries": [
+      [
+        0,
+        7
+      ],
+      [
+        7,
+        11
+      ],
+      [
+        11,
+        18
+      ]
+    ],
+    "sha256s": [
+      "d011f639d0a710deea9a2e68f476a1e34be002f9de9a70c08895264194d85f2a",
+      "eece0ec5f13a634924098b149a59afc92229efd3f81eacd8dfeaa6e40aed76e0",
+      "54d3035e6b5d09156cc96d826d2cefbeb8bfc8a2f967cfac47f77dcecf9bdc0c"
+    ]
+  },
+  {
+    "name": "ESC followed by 0x03 is one 2-byte command, max 9",
+    "run_hex": "4d312c31031b0344322c32034803",
+    "chunk_max_bytes": 9,
+    "boundaries": [
+      [
+        0,
+        7
+      ],
+      [
+        7,
+        14
+      ]
+    ],
+    "sha256s": [
+      "808ea2358691f4550ec52b904f6eb7dbf638c038d1aacf595bae1affee8e4dca",
+      "db202e1b5a92ffb164436e9697d2316c9de6c9f48fb641e319308ded540802c1"
+    ]
+  }
+]

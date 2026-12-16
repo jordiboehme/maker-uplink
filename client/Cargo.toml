@@ -1,0 +1,53 @@
+[package]
+name = "maker-uplink-client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Client for the Maker Uplink protocol: talk to an ESPHome box that drives a cutting plotter over Wi-Fi."
+publish = false
+
+[features]
+fake-box = []
+cli = ["fake-box"]
+
+[dependencies]
+mdns-sd = { version = "=0.23.0", default-features = false }
+base64 = "=0.23.1"
+crossbeam-channel = "=0.5.17"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+getrandom = "=0.4.4"
+hkdf = "=0.13.0"
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = { version = "=0.11.3", features = ["zeroize"] }
+socket2 = "=0.6.7"
+snow = { version = "=0.10.3", default-features = false, features = ["std", "use-curve25519", "use-sha2", "use-chacha20poly1305", "use-getrandom"] }
+thiserror = "=2.0.21"
+zeroize = "=1.9.2"
+
+[[test]]
+name = "conn"
+required-features = ["fake-box"]
+
+[[test]]
+name = "fake_box"
+required-features = ["fake-box"]
+
+[[test]]
+name = "run"
+required-features = ["fake-box"]
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
+[[bin]]
+name = "uplink"
+path = "src/bin/uplink.rs"
+required-features = ["cli"]
+
+# Deflate and SHA-256 live in dependencies; unoptimized they make the
+# 50 MiB run test slow in debug builds.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,102 @@
+[
+  {
+    "name": "pairing intro, ok",
+    "app_versions": [
+      1
+    ],
+    "key_id_hex": "00000000000000000000000000000000",
+    "app_bytes_hex": "4d4b5550010100000000000000000000000000000000",
+    "box_status": 0,
+    "box_version": 1,
+    "box_versions": [
+      1
+    ],
+    "box_bytes_hex": "4d4b555000010101"
+  },
+  {
+    "name": "keyed intro, ok",
+    "app_versions": [
+      1
+    ],
+    "key_id_hex": "101112131415161718191a1b1c1d1e1f",
+    "app_bytes_hex": "4d4b55500101101112131415161718191a1b1c1d1e1f",
+    "box_status": 0,
+    "box_version": 1,
+    "box_versions": [
+      1
+    ],
+    "box_bytes_hex": "4d4b555000010101"
+  },
+  {
+    "name": "app offers several versions, box picks highest common",
+    "app_versions": [
+      1,
+      2,
+      3
+    ],
+    "key_id_hex": "101112131415161718191a1b1c1d1e1f",
+    "app_bytes_hex": "4d4b555003010203101112131415161718191a1b1c1d1e1f",
+    "box_status": 0,
+    "box_version": 1,
+    "box_versions": [
+      1
+    ],
+    "box_bytes_hex": "4d4b555000010101"
+  },
+  {
+    "name": "status 1: no common version",
+    "app_versions": [
+      2
+    ],
+    "key_id_hex": "101112131415161718191a1b1c1d1e1f",
+    "app_bytes_hex": "4d4b55500102101112131415161718191a1b1c1d1e1f",
+    "box_status": 1,
+    "box_version": 0,
+    "box_versions": [
+      1
+    ],
+    "box_bytes_hex": "4d4b555001000101"
+  },
+  {
+    "name": "status 2: unknown key",
+    "app_versions": [
+      1
+    ],
+    "key_id_hex": "101112131415161718191a1b1c1d1e1f",
+    "app_bytes_hex": "4d4b55500101101112131415161718191a1b1c1d1e1f",
+    "box_status": 2,
+    "box_version": 0,
+    "box_versions": [
+      1
+    ],
+    "box_bytes_hex": "4d4b555002000101"
+  },
+  {
+    "name": "status 3: pairing not open",
+    "app_versions": [
+      1
+    ],
+    "key_id_hex": "00000000000000000000000000000000",
+    "app_bytes_hex": "4d4b5550010100000000000000000000000000000000",
+    "box_status": 3,
+    "box_version": 0,
+    "box_versions": [
+      1
+    ],
+    "box_bytes_hex": "4d4b555003000101"
+  },
+  {
+    "name": "status 4: busy",
+    "app_versions": [
+      1
+    ],
+    "key_id_hex": "101112131415161718191a1b1c1d1e1f",
+    "app_bytes_hex": "4d4b55500101101112131415161718191a1b1c1d1e1f",
+    "box_status": 4,
+    "box_version": 0,
+    "box_versions": [
+      1
+    ],
+    "box_bytes_hex": "4d4b555004000101"
+  }
+]
