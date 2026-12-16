@@ -241,18 +241,21 @@
     "name": "answer ok with state",
     "direction": "box",
     "message": {
-      "type": "state",
-      "state": "idle",
-      "run_id": null,
-      "run_name": null,
-      "bytes_total": 0,
-      "bytes_sent": 0,
-      "chunks_total": 0,
-      "chunk_next": null,
-      "reason": null,
-      "holder": null,
-      "waiting": null,
-      "req": 2
+      "type": "ok",
+      "req": 2,
+      "state": {
+        "type": "state",
+        "state": "idle",
+        "run_id": null,
+        "run_name": null,
+        "bytes_total": 0,
+        "bytes_sent": 0,
+        "chunks_total": 0,
+        "chunk_next": null,
+        "reason": null,
+        "holder": null,
+        "waiting": null
+      }
     }
   },
   {

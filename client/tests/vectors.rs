@@ -1,7 +1,7 @@
 use std::io::{Cursor, ErrorKind};
 use std::path::PathBuf;
 
-use maker_uplink_client::messages::{BoxMsg, Hello, Request};
+use maker_uplink_client::messages::{BoxMsg, ErrorCode, Hello, PairFailReason, Request, State};
 use maker_uplink_client::wire::{
     AppIntro, BoxIntro, IntroStatus, MAX_DATA, PAIRING_PSK, PORT, Plain, VERSIONS, WireError,
     read_frame, write_frame,
@@ -231,4 +231,71 @@ fn hello_without_kems_defaults_to_empty_and_unknown_fields_are_ignored() {
 fn unknown_box_type_is_an_error() {
     assert!(BoxMsg::from_json(serde_json::json!({"type": "nope"})).is_err());
     assert!(BoxMsg::from_json(serde_json::json!({"req": 1})).is_err());
+}
+
+#[test]
+fn unknown_error_code_still_answers_the_request() {
+    let m = BoxMsg::from_json(
+        serde_json::json!({"type":"error","req":42,"code":"brand_new","message":"x"}),
+    )
+    .unwrap();
+    match m {
+        BoxMsg::Error { req, code, .. } => {
+            assert_eq!(req, 42);
+            assert_eq!(code, ErrorCode::Unknown);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn unknown_state_parses() {
+    let mut v = vector("messages.json").as_array().unwrap()[2]["message"].clone();
+    v["state"] = Value::from("warp_speed");
+    match BoxMsg::from_json(v).unwrap() {
+        BoxMsg::State(s) => assert_eq!(s.state, State::Unknown),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn unknown_pair_fail_reason_parses() {
+    match BoxMsg::from_json(serde_json::json!({"type":"pair_failed","reason":"gremlins"})).unwrap()
+    {
+        BoxMsg::PairFailed { reason } => assert_eq!(reason, PairFailReason::Unknown),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn known_values_never_serialize_as_unknown() {
+    assert_eq!(
+        serde_json::to_value(State::NoMachine).unwrap(),
+        "no_machine"
+    );
+    assert_eq!(serde_json::to_value(ErrorCode::Kem).unwrap(), "kem");
+    assert_eq!(serde_json::to_value(PairFailReason::Full).unwrap(), "full");
+}
+
+#[test]
+fn state_answer_is_an_ok_with_state() {
+    let v = vector("messages.json");
+    let m = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == "answer ok with state")
+        .unwrap();
+    let parsed = BoxMsg::from_json(m["message"].clone()).unwrap();
+    assert!(matches!(parsed, BoxMsg::Ok { req: 2, .. }));
+    let state = parsed.answer_state().unwrap().unwrap();
+    assert_eq!(state.state, State::Idle);
+    assert!(
+        BoxMsg::Ok {
+            req: 1,
+            extra: Default::default()
+        }
+        .answer_state()
+        .is_none()
+    );
 }

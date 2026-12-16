@@ -67,6 +67,9 @@ pub enum State {
     Done,
     Failed,
     Stopped,
+    /// A state a newer box sends.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,7 +88,7 @@ pub struct Wait {
     pub actions: Vec<String>,
 }
 
-/// The state of the box. As an answer to `state` it carries the `req`.
+/// The state of the box. The answer to a `state` request is an ok with this in `state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename = "state")]
 pub struct StateMsg {
@@ -99,8 +102,6 @@ pub struct StateMsg {
     pub reason: Option<String>,
     pub holder: Option<Holder>,
     pub waiting: Option<Wait>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub req: Option<u32>,
 }
 
 /// A button press or a Home Assistant action. Sent only to the holder.
@@ -130,6 +131,9 @@ pub enum PairFailReason {
     Timeout,
     Full,
     Closed,
+    /// A reason a newer box sends.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +150,9 @@ pub enum ErrorCode {
     UnknownRun,
     Update,
     Kem,
+    /// A code a newer box sends.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +316,15 @@ impl BoxMsg {
             },
             other => return Err(bad(format!("The message type {other} is not known."))),
         })
+    }
+
+    /// For an ok answer to `state`: the state object in `extra`.
+    pub fn answer_state(&self) -> Option<Result<StateMsg, WireError>> {
+        let Self::Ok { extra, .. } = self else {
+            return None;
+        };
+        let v = extra.get("state")?;
+        Some(serde_json::from_value(v.clone()).map_err(bad))
     }
 
     /// The JSON object of this message.
