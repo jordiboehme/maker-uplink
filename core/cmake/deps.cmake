@@ -1,5 +1,4 @@
 # Dependencies of the core. Each one is pinned by release URL and SHA-256.
-# Other dependencies (miniz) come with the tasks that use them.
 include(FetchContent)
 
 # Header-only libraries: populate only, never add_subdirectory their own build.
@@ -57,7 +56,16 @@ FetchContent_Declare(mlkem_native
   SOURCE_SUBDIR uplink_no_cmake
 )
 
-FetchContent_MakeAvailable(esphome_libsodium noise_c mlkem_native)
+# miniz (MIT): tinfl gives the raw inflate of the chunk check. tdefl is built
+# for the tests only, to make the packed chunks.
+FetchContent_Declare(miniz
+  URL https://github.com/richgel999/miniz/archive/refs/tags/3.1.2.tar.gz
+  URL_HASH SHA256=98468f8924934b723276680f85238b6c78bf1f8b49b4459cc9b7214a20e2e9fb
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  SOURCE_SUBDIR uplink_no_cmake
+)
+
+FetchContent_MakeAvailable(esphome_libsodium noise_c mlkem_native miniz)
 
 set(_sodium ${esphome_libsodium_SOURCE_DIR}/libsodium/src/libsodium)
 add_library(sodium STATIC
@@ -118,3 +126,21 @@ target_include_directories(uplink_mlkem SYSTEM PUBLIC ${mlkem_native_SOURCE_DIR}
 target_include_directories(uplink_mlkem PUBLIC ${UPLINK_COMPONENT_DIR})
 target_compile_definitions(uplink_mlkem PUBLIC MLK_CONFIG_FILE="uplink_mlkem_config.h")
 target_compile_options(uplink_mlkem PRIVATE -w)
+
+# miniz: its CMake build writes miniz_export.h; here it is an empty macro.
+file(WRITE ${CMAKE_BINARY_DIR}/miniz_gen/miniz_export.h "#ifndef MINIZ_EXPORT\n#define MINIZ_EXPORT\n#endif\n")
+set(_miniz_defs MINIZ_NO_STDIO MINIZ_NO_TIME MINIZ_NO_ARCHIVE_APIS MINIZ_NO_ZLIB_APIS)
+
+# Core: raw inflate only, no malloc.
+add_library(uplink_miniz STATIC ${miniz_SOURCE_DIR}/miniz_tinfl.c)
+target_include_directories(uplink_miniz SYSTEM PUBLIC ${miniz_SOURCE_DIR} ${CMAKE_BINARY_DIR}/miniz_gen)
+target_compile_definitions(uplink_miniz PUBLIC ${_miniz_defs}
+  PRIVATE MINIZ_NO_DEFLATE_APIS MINIZ_NO_MALLOC)
+target_compile_options(uplink_miniz PRIVATE -w)
+
+# Tests: raw deflate to make test chunks.
+add_library(uplink_miniz_deflate STATIC ${miniz_SOURCE_DIR}/miniz_tdef.c ${miniz_SOURCE_DIR}/miniz.c)
+target_include_directories(uplink_miniz_deflate SYSTEM PUBLIC ${miniz_SOURCE_DIR} ${CMAKE_BINARY_DIR}/miniz_gen)
+target_compile_definitions(uplink_miniz_deflate PUBLIC ${_miniz_defs}
+  PRIVATE MINIZ_NO_INFLATE_APIS)
+target_compile_options(uplink_miniz_deflate PRIVATE -w)

@@ -16,7 +16,7 @@ file(GLOB UPLINK_CORE_SOURCES CONFIGURE_DEPENDS "${UPLINK_COMPONENT_DIR}/uplink_
 
 add_library(uplink_core STATIC ${UPLINK_CORE_SOURCES})
 target_include_directories(uplink_core PUBLIC "${UPLINK_COMPONENT_DIR}")
-target_link_libraries(uplink_core PUBLIC uplink_arduinojson noise_c sodium uplink_mlkem)
+target_link_libraries(uplink_core PUBLIC uplink_arduinojson noise_c sodium uplink_mlkem uplink_miniz)
 target_compile_options(uplink_core PRIVATE -fno-exceptions -fno-rtti -Wall -Wextra -Werror)
 
 if(UPLINK_SANITIZE)
@@ -35,8 +35,10 @@ add_executable(uplink_core_tests
   tests/design_rules.cpp
   tests/noise_initiator.cpp
   tests/noise_test.cpp
-  tests/kem_test.cpp)
-target_link_libraries(uplink_core_tests PRIVATE uplink_core uplink_doctest)
+  tests/kem_test.cpp
+  tests/chunk_test.cpp
+  tests/test_driver_test.cpp)
+target_link_libraries(uplink_core_tests PRIVATE uplink_core uplink_doctest uplink_miniz_deflate)
 target_compile_options(uplink_core_tests PRIVATE -Wall -Wextra -Werror)
 target_compile_definitions(uplink_core_tests PRIVATE
   UPLINK_REPO_ROOT="${UPLINK_REPO_ROOT}"
