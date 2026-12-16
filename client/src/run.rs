@@ -76,14 +76,8 @@ pub struct RunSender {
     /// One past the highest chunk the box took. Every chunk below it is on the
     /// box, so a `want` for it is old and needs no answer.
     next: u32,
-    /// The state that [`RunSender::resume_on`] read. No push comes for it, so
-    /// [`RunSender::pump`] looks at it first.
-    resumed: Option<StateMsg>,
     /// How long one request may take.
     timeout: Duration,
-    /// An earlier call failed, so the box may have used a `want` that this
-    /// sender never answered. [`RunSender::pump`] reads the state first.
-    resync: bool,
 }
 
 impl RunSender {
@@ -94,9 +88,7 @@ impl RunSender {
             run_id,
             name,
             next: 0,
-            resumed: None,
             timeout: RUN_REQUEST_TIMEOUT,
-            resync: false,
         }
     }
 
@@ -154,14 +146,7 @@ impl RunSender {
     ///
     /// While it runs it must be the only reader of [`Connection::pushes`].
     pub fn load(&mut self, conn: &Connection) -> Result<(), ClientError> {
-        let r = self.load_inner(conn);
-        self.resync = r.is_err();
-        r
-    }
-
-    fn load_inner(&mut self, conn: &Connection) -> Result<(), ClientError> {
         self.next = 0;
-        self.resumed = None;
         conn.request(
             Request::Upload {
                 run_id: self.run_id.clone(),
@@ -225,6 +210,13 @@ impl RunSender {
     /// - `no_machine`, or a state of another run or of no run: this run is no
     ///   longer on the box.
     ///
+    /// `pump` first reads the state and sends the chunk the box wants next,
+    /// as [`RunSender::resume_on`] does, and reports that state. The box sends
+    /// each `want` only once, and the one for this chunk may have gone to a
+    /// connection that is dead now, or been lost with an answer that timed
+    /// out. So `pump` works after a reconnect, after a `start` or `resume`
+    /// whose answer was lost, and after any earlier error.
+    ///
     /// A run in `sent` waits for the plotter. When it does not say it is ready,
     /// the person may confirm that it stopped; sending `machine_stopped` is the
     /// caller's choice, so `pump` reports `sent` and keeps waiting.
@@ -237,36 +229,16 @@ impl RunSender {
     /// takes is lost and a streamed run would wait for ever.
     ///
     /// Fails with [`ClientError::Disconnected`] when the connection drops.
-    /// Then open a new connection and call [`RunSender::resume_on`], or call
-    /// `pump` on it at once. After any error (a [`ClientError::Timeout`] of a
-    /// chunk, for example) the next `pump` first does what
-    /// [`RunSender::resume_on`] does, because the box may have used a `want`
-    /// that was never answered.
+    /// Then open a new connection and call `pump` on it again.
     pub fn pump(
         &mut self,
         conn: &Connection,
         on: &mut dyn FnMut(Progress),
     ) -> Result<StateMsg, ClientError> {
-        let r = self.pump_inner(conn, on);
-        if r.is_err() {
-            self.resync = true;
-        }
-        r
-    }
-
-    fn pump_inner(
-        &mut self,
-        conn: &Connection,
-        on: &mut dyn FnMut(Progress),
-    ) -> Result<StateMsg, ClientError> {
-        if self.resync {
-            self.resume_on(conn)?;
-        }
-        if let Some(state) = self.resumed.take() {
-            on(Progress::State(state.clone()));
-            if self.is_end(&state) {
-                return Ok(state);
-            }
+        let state = self.sync(conn)?;
+        on(Progress::State(state.clone()));
+        if self.is_end(&state) {
+            return Ok(state);
         }
         loop {
             let msg = conn
@@ -299,24 +271,27 @@ impl RunSender {
 
     /// Go on after a reconnect, on the new connection: read the state, check
     /// that the box still has this run, and send the chunk the box wants next.
-    /// Then call [`RunSender::pump`].
+    /// Then call [`RunSender::pump`], which does the same again first.
     ///
     /// Needs no hold. A run that was loading before the start gets its first
     /// chunks here. A run that is only loaded (not started) or paused needs
     /// `hold` on this connection before [`RunSender::start`] or `resume`.
     ///
     /// Fails with [`ClientError::Protocol`] when the box has another run or no
-    /// run. After an error, call it again or call [`RunSender::pump`], which
-    /// then does the same first.
+    /// run.
     pub fn resume_on(&mut self, conn: &Connection) -> Result<(), ClientError> {
-        let r = self.resume_inner(conn);
-        self.resync = r.is_err();
-        r
+        let state = self.sync(conn)?;
+        self.check_run(&state)
     }
 
-    fn resume_inner(&mut self, conn: &Connection) -> Result<(), ClientError> {
+    /// Read the state. When the box has this run, send the chunk it wants
+    /// next (or the load chunks while it loads). Gives the state that was
+    /// read. A state of another run or of no run is given as it is.
+    fn sync(&mut self, conn: &Connection) -> Result<StateMsg, ClientError> {
         let state = state_of(conn, self.timeout)?;
-        self.check_run(&state)?;
+        if self.check_run(&state).is_err() {
+            return Ok(state);
+        }
         if let Some(index) = state.chunk_next {
             if index >= self.chunks_total() {
                 return Err(ClientError::Protocol(format!(
@@ -327,7 +302,7 @@ impl RunSender {
             }
             self.next = index;
             match state.state {
-                State::Idle if state.reason.is_none() => return self.finish_load(conn),
+                State::Idle if state.reason.is_none() => self.finish_load(conn)?,
                 State::Running | State::Stalled | State::Paused => {
                     match self.send(conn, index) {
                         Ok(()) => {}
@@ -349,8 +324,7 @@ impl RunSender {
             // The box has every chunk.
             self.next = self.chunks_total();
         }
-        self.resumed = Some(state);
-        Ok(())
+        Ok(state)
     }
 
     /// Send chunk `index`. On success the box has every chunk up to it.

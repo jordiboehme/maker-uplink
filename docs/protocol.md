@@ -265,6 +265,8 @@ The holder is one running app, not only one key. A window and a command-line too
 
 After a reconnect the app sends `state`. If `run_id` matches the run it was sending, it sends chunks from `chunk_next`. A chunk that the box already has is answered with ok and `"duplicate":true`.
 
+The box sends each `want` once. A `want` that went to a connection that is dead now is not sent again. So the app does not wait for a `want` after a reconnect: it reads `state` and sends `chunk_next` itself. This also holds after `start` or `resume` on a new connection, and after a request whose answer never came. When both slots are full, that chunk gets `state`, and the box sends `want` when a slot is free.
+
 ## Versions
 
 Both sides name the versions they speak in the intro. They use the highest common one. If there is none, the box answers with status 1 and its list, and the app tells the person which side to update.

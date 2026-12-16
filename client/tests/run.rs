@@ -452,3 +452,98 @@ fn pump_after_a_failed_resume_does_not_hang() {
     assert_eq!(fb.received(), run);
     assert_eq!(fb.duplicates(), 0);
 }
+
+#[test]
+fn start_answer_lost_then_reconnect_does_not_hang() {
+    let fb = FakeBox::start(config()).unwrap();
+    let (conn, hello) = open(&fb);
+    let run = gpgl_job(40_000, 12, Coords::Walk);
+    let mut s = sender_with(&hello, "run-z", &run, 4_000);
+    assert!(s.is_streamed());
+    hold(&conn);
+    s.load(&conn).unwrap();
+    // The start works on the box, but its answer comes too late.
+    s.set_request_timeout(Duration::from_millis(300));
+    fb.hold_next_answer();
+    assert_eq!(s.start(&conn).unwrap_err(), ClientError::Timeout);
+    // The box sent want for chunk 2 to this connection; nobody answers it.
+    assert!(fb.wait_state(State::Stalled, T));
+    fb.drop_connections();
+    drop(conn);
+
+    let (conn2, _) = open(&fb);
+    hold(&conn2);
+    s.set_request_timeout(T);
+    // A second start has no effect. The box will not ask for chunk 2 again.
+    s.start(&conn2).unwrap();
+    let end = with_watchdog(
+        Duration::from_secs(10),
+        || fb.drop_connections(),
+        || s.pump(&conn2, &mut |_| {}),
+    )
+    .unwrap();
+    assert_eq!(end.state, State::Done);
+    assert_eq!(fb.received(), run);
+}
+
+#[test]
+fn resume_after_reconnect_does_not_hang() {
+    let fb = FakeBox::start(config()).unwrap();
+    let (conn, hello) = open(&fb);
+    let run = gpgl_job(40_000, 13, Coords::Walk);
+    let mut s = sender_with(&hello, "run-r", &run, 4_000);
+    assert!(s.is_streamed());
+    hold(&conn);
+    s.load(&conn).unwrap();
+    s.start(&conn).unwrap();
+    // The box sent want for chunk 2 to this connection; nobody answers it.
+    assert!(fb.wait_state(State::Stalled, T));
+    conn.request(
+        Request::Pause {
+            run_id: "run-r".into(),
+        },
+        T,
+    )
+    .unwrap();
+    assert!(fb.wait_state(State::Paused, T));
+    fb.drop_connections();
+    drop(conn);
+
+    let (conn2, _) = open(&fb);
+    hold(&conn2);
+    conn2
+        .request(
+            Request::Resume {
+                run_id: "run-r".into(),
+            },
+            T,
+        )
+        .unwrap();
+    let end = with_watchdog(
+        Duration::from_secs(10),
+        || fb.drop_connections(),
+        || s.pump(&conn2, &mut |_| {}),
+    )
+    .unwrap();
+    assert_eq!(end.state, State::Done);
+    assert_eq!(fb.received(), run);
+}
+
+#[test]
+fn pump_returns_the_state_when_the_box_has_another_run() {
+    let fb = FakeBox::start(config()).unwrap();
+    let (conn, hello) = open(&fb);
+    let run = gpgl_job(20_000, 14, Coords::Walk);
+    let mut a = sender(&hello, "run-a", &run);
+    hold(&conn);
+    a.load(&conn).unwrap();
+
+    let mut b = sender(&hello, "run-b", &run);
+    let end = with_watchdog(
+        Duration::from_secs(10),
+        || fb.drop_connections(),
+        || b.pump(&conn, &mut |_| {}),
+    )
+    .unwrap();
+    assert_eq!(end.run_id.as_deref(), Some("run-a"));
+}
