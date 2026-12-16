@@ -384,7 +384,7 @@ fn lost_connection(
     holder_id: &str,
     release: Request,
 ) -> String {
-    println!("The connection to the box was lost. I try once to release the box.");
+    eprintln!("The connection to the box was lost. Trying once to release the box.");
     let released = Connection::open(*addr, &Credentials::Key(key.clone()), T)
         .map_err(|e| e.to_string())
         .and_then(|(c, _)| {

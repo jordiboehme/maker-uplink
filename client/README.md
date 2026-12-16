@@ -50,7 +50,7 @@ cargo run --features cli --bin uplink -- send 127.0.0.1:6060 --key key.json my-r
 
 ### Against a real box
 
-Find the box with `uplink list`, or use the address that you know. Hold the button on the box for 5 seconds to open the pairing window. Then run `uplink pair <addr> > key.json` and press the button once. Use the key file for all other commands.
+Find the box with `uplink list`, or use the address that you know. Hold the button on the box for 5 seconds to open the pairing window. Then run `umask 077; uplink pair <addr> > key.json` and press the button once. Use the key file for all other commands.
 
 The key file holds a secret. Keep it private. `uplink` warns when other users can read it.
 
