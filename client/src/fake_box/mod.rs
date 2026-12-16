@@ -203,9 +203,13 @@ impl FakeBox {
         });
     }
 
-    /// The 15 s press: forget every key. Open connections stay open.
+    /// The 15 s press: forget every key and close every keyed connection.
+    /// A pairing connection stays open.
     pub fn wipe_keys(&self) {
-        self.shared.with(|inner| inner.machine.wipe_keys());
+        self.shared.with(|inner| {
+            let outs = inner.machine.wipe_keys();
+            inner.deliver(outs);
+        });
     }
 
     /// How fast the test plotter takes bytes. 0 holds it still, `u64::MAX`

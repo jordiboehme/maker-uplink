@@ -362,8 +362,15 @@ impl Machine {
         self.corrupt_next_ct = true;
     }
 
-    pub(crate) fn wipe_keys(&mut self) {
+    /// The 15 s press: forget every key and close every keyed connection, so
+    /// no session with a removed key goes on. Pairing connections stay.
+    pub(crate) fn wipe_keys(&mut self) -> Vec<Out> {
         self.keys.clear();
+        self.conns
+            .iter()
+            .filter(|(_, c)| !c.pairing)
+            .map(|(&id, _)| Out::Close(id))
+            .collect()
     }
 
     /// The long press: open the pairing window.
@@ -623,6 +630,18 @@ impl Machine {
         now: Instant,
         out: &mut Vec<Out>,
     ) -> Value {
+        // Fields first, as the box reads them: a missing app_name, or a kem
+        // or ek that is not a string, is bad_request.
+        let not_text = |name: &str| {
+            msg.get(name)
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+        };
+        let Some(app_name) = str_field(msg, "app_name") else {
+            return error(req, "bad_request", "The app name is missing.");
+        };
+        if not_text("kem") || not_text("ek") {
+            return error(req, "bad_request", "The request is not valid.");
+        }
         if str_field(msg, "kem") != Some(KEM_NAME) {
             return error(
                 req,
@@ -633,9 +652,6 @@ impl Machine {
         let ek = str_field(msg, "ek").and_then(|s| STANDARD.decode(s).ok());
         let Some(ek) = ek.filter(|ek| kem::encapsulate(ek, [0; 32]).is_ok()) else {
             return error(req, "kem", "The ML-KEM-1024 key is not valid.");
-        };
-        let Some(app_name) = str_field(msg, "app_name") else {
-            return error(req, "bad_request", "The app name is missing.");
         };
         if self.pending_pair.is_some() {
             return error(req, "state", "A pairing already waits for the button.");

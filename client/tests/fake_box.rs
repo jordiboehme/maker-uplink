@@ -578,6 +578,30 @@ fn pair_without_kem_is_refused() {
 }
 
 #[test]
+fn pair_checks_fields_before_kem() {
+    // As protocol.md says: a missing app_name, or a field of the wrong type,
+    // gets bad_request before the kem checks.
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    fb.open_pairing();
+    let (conn, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    let (ek, _) = kem::keygen([5; 64]);
+    let ek = STANDARD.encode(&ek);
+    for msg in [
+        json!({"type": "pair", "kem": "X", "ek": "AAAA"}),
+        json!({"type": "pair", "app_name": "a", "kem": 1024, "ek": ek}),
+        json!({"type": "pair", "app_name": "a", "kem": kem::KEM_NAME, "ek": 5}),
+        json!({"type": "pair", "app_name": 7, "kem": kem::KEM_NAME, "ek": ek}),
+    ] {
+        assert_eq!(
+            code(conn.request_json(obj(msg.clone()), T).unwrap_err()),
+            ErrorCode::BadRequest,
+            "{msg}"
+        );
+    }
+    assert!(!fb.wait_pair_pending(Duration::from_millis(50)));
+}
+
+#[test]
 fn pair_with_bad_ek_is_refused() {
     let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
     fb.open_pairing();
@@ -864,6 +888,27 @@ fn wiped_keys_are_unknown() {
         Connection::open(fb.addr(), &Credentials::Key(paired(KEY_ID, KEY)), T).unwrap_err(),
         ClientError::Refused(IntroStatus::UnknownKey)
     );
+}
+
+#[test]
+fn wipe_closes_keyed_connections() {
+    // A wipe takes access away: no session with a removed key goes on.
+    let fb = FakeBox::start(config()).unwrap();
+    let keyed = open(&fb);
+    let other = open_other(&fb);
+    fb.open_pairing();
+    let (pairing, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    fb.wipe_keys();
+    assert_eq!(
+        keyed.request(Request::State, T).unwrap_err(),
+        ClientError::Disconnected
+    );
+    assert_eq!(
+        other.request(Request::State, T).unwrap_err(),
+        ClientError::Disconnected
+    );
+    // The pairing connection stays open.
+    pairing.request(Request::State, T).unwrap();
 }
 
 #[test]

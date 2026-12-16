@@ -383,7 +383,7 @@ void Core::on_press(Press press, uint64_t now_ms) {
   expire_pairing(now_ms);
   switch (press) {
     case Press::Long: pairing_.open_window(now_ms); break;
-    case Press::Wipe: wipe_keys(); break;
+    case Press::Wipe: wipe_keys(now_ms); break;
     case Press::Short: short_press(now_ms); break;
   }
   push_state(now_ms);
@@ -436,7 +436,13 @@ bool Core::button_event(uint64_t now_ms) {
   return true;
 }
 
-void Core::wipe_keys() {
+void Core::wipe_keys(uint64_t now_ms) {
+  // A wipe takes access away (a lost laptop): no session with a removed key
+  // goes on. Pairing connections stay.
+  for (const auto &s : sessions_) {
+    if (s->admitted() && !s->pairing) s->close();
+  }
+  refresh_presence(now_ms);
   if (persisted_.keys.empty()) return;
   for (StoredKey &k : persisted_.keys) sodium_memzero(k.key.data(), k.key.size());
   persisted_.keys.clear();

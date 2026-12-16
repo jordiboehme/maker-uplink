@@ -366,6 +366,27 @@ TEST_CASE("wipe_press_removes_all_keys") {
   CHECK(box.store.saves == 1);
 }
 
+TEST_CASE("wipe_closes_keyed_connections") {
+  // A wipe takes access away: no session with a removed key goes on.
+  TestBox box;
+  TestApp a(box, test_key(1));
+  TestApp b(box, test_key(2));
+  box.core().on_press(Press::Long, box.now());
+  auto pairing = TestApp::pairing(box);
+  REQUIRE(a.open());
+  REQUIRE(b.open());
+  REQUIRE(pairing->open());
+  box.core().on_press(Press::Wipe, box.now());
+  CHECK(a.closed());
+  CHECK(b.closed());
+  CHECK(a.pushes().empty());
+  CHECK(!a.garbled());
+  // The pairing connection stays, and can still pair.
+  CHECK(!pairing->closed());
+  CHECK(pairing->request(R"({"type":"state"})")["type"] == "ok");
+  CHECK(box.core().snapshot().connections == 1);
+}
+
 TEST_CASE("unpair_deletes_this_key_and_closes") {
   TestBox box;
   TestApp a(box, test_key(1));

@@ -267,7 +267,7 @@ The last chunk must end with `H` and ETX for the driver `silhouette-gpgl` (see T
 
 ## Pairing
 
-The person opens the pairing window with a long press (5 s) on the box. It stays open for 2 minutes. The box keeps up to 8 keys. A short press on the box confirms the pairing. A 15 s press removes every key. Connections that are open stay open until they close.
+The person opens the pairing window with a long press (5 s) on the box. It stays open for 2 minutes. The box keeps up to 8 keys. A short press on the box confirms the pairing. A 15 s press removes every key and closes every keyed connection at once. So a lost laptop loses its access, also in a session that is open. A pairing connection stays open.
 
 An app that pairs connects with key id zero and the pairing PSK, sends `pair`, and waits.
 
