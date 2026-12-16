@@ -1236,6 +1236,20 @@ fn failed_check_while_loading_goes_to_idle() {
 }
 
 #[test]
+fn power_cycle_keeps_the_hold() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    hold(&conn, "h1", "Desk").unwrap();
+    fb.power_cycle();
+    // The hold is in flash: another holder is busy, the holder holds again.
+    assert_eq!(
+        code(hold(&open_other(&fb), "h2", "Laptop").unwrap_err()),
+        ErrorCode::Busy
+    );
+    hold(&open(&fb), "h1", "Desk").unwrap();
+}
+
+#[test]
 fn power_cycle_while_loading_is_idle() {
     let fb = FakeBox::start(config()).unwrap();
     let conn = open(&fb);

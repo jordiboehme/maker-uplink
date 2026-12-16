@@ -73,10 +73,20 @@ TEST_CASE("idle_500_ms_after_the_last_byte") {
 
 TEST_CASE("test_driver_has_no_rules") {
   TestDriver driver(1000);
-  const uint8_t any[] = {'F', 'B', 3};
+  const uint8_t any[] = {'Z', 'Z', 3};
   CHECK(std::string(driver.name()) == "test");
   CHECK(driver.allows(any));
   CHECK(driver.last_chunk_ok(any));
   std::string reason;
   CHECK(driver.ready_for_start(reason));
+}
+
+TEST_CASE("huge_rate_and_long_time_do_not_wrap") {
+  TestDriver driver(UINT64_MAX / 3);
+  driver.begin_run();
+  CHECK(driver.offer(std::vector<uint8_t>(100, 1), 0) == 100);
+  CHECK(driver.accepted(UINT64_MAX - 1) == 100);
+  CHECK(driver.machine_idle(UINT64_MAX - 1));
+  // Time that goes back does not undo the idle machine.
+  CHECK(driver.machine_idle(5));
 }

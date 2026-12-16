@@ -41,6 +41,7 @@
 #include "uplink_messages.h"
 #include "uplink_pairing.h"
 #include "uplink_ports.h"
+#include "uplink_run.h"
 #include "uplink_session.h"
 #include "uplink_types.h"
 
@@ -117,8 +118,9 @@ class Core final : private SessionHost {
   void on_upload(Session &s, const ParsedRequest &p, uint64_t now_ms);
   void on_chunk(Session &s, const ParsedRequest &p, uint64_t now_ms);
   void on_run_request(Session &s, const ParsedRequest &p, uint64_t now_ms);
-  void on_not_yet(Session &s, const ParsedRequest &p, uint64_t now_ms);
+  void on_update(Session &s, const ParsedRequest &p, uint64_t now_ms);
 
+  void answer(Session &s, uint32_t req, const RunMachine::Outcome &outcome);
   void answer_ok(Session &s, uint32_t req, const OkExtras &extras = {});
   void answer_error(Session &s, uint32_t req, ErrorCode code, std::string_view message);
   void answer_busy(Session &s, uint32_t req, uint64_t now_ms);
@@ -139,6 +141,10 @@ class Core final : private SessionHost {
 
   // Sends the state to every open connection whose gate lets it through.
   void push_state(uint64_t now_ms);
+  // Saves and sends the want that the run machine left behind.
+  void run_effects();
+  // Frees the slots that closed connections were reading chunks into.
+  void release_closed();
   StateView state_view() const;
 
   Session *find(ConnId conn);
@@ -155,16 +161,16 @@ class Core final : private SessionHost {
   Driver &driver_;
   Store &store_;
   Random &random_;
-  [[maybe_unused]] SlotMemory &slots_;
   Persisted persisted_;
   Hold hold_;
   std::vector<std::unique_ptr<Session>> sessions_;
   ConnId next_id_ = 1;
-  BoxState state_ = BoxState::NoMachine;
+  RunMachine runs_;
   std::optional<MachineInfo> machine_;
   std::optional<WaitView> waiting_;
   uint64_t wait_set_ms_ = 0;  // when the wait was last set or replaced
   Pairing pairing_;
+  bool update_requested_ = false;
 };
 
 }  // namespace maker_uplink::core

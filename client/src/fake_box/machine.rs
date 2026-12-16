@@ -411,8 +411,15 @@ impl Machine {
         self.conns.clear();
         self.pending_pair = None;
         self.pairing_until = None;
-        self.holder = None;
+        // The hold is in flash: it lasts until `release` or a take-over. The
+        // holder is away from now on (see `track_away`).
+        self.away_since = None;
         self.waiting = None;
+        // A disconnect of the plotter is not kept in flash, only the reset
+        // mark (a disconnect and a connect).
+        if !self.replugged_since_end {
+            self.unplugged_since_end = false;
+        }
         match self.state {
             State::Running | State::Stalled | State::Paused | State::Sent => {
                 self.fail("interrupted", &mut out);

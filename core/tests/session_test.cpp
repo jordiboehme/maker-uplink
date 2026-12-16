@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "harness.h"
+#include "runs.h"
 #include "uplink_session.h"
 
 using namespace maker_uplink::core;
@@ -450,6 +451,48 @@ TEST_CASE("bytes_sent_only_pushes_at_most_4_per_second") {
   CHECK(!gate.should_push(view, p + 5000));  // nothing new
 }
 
+TEST_CASE("bytes_sent_pushes_at_most_4_per_second_in_a_run") {
+  TestBox box;
+  box.driver.set_rate(4000);  // 4 bytes per ms: the run takes about 5 s
+  box.plug();
+  TestApp app(box, test_key(1));
+  TestApp watcher(box, test_key(2));
+  REQUIRE(app.request(hold_json("h1"))["type"] == "ok");
+  const TestRun run = make_run("r1", 1, 20000);
+  load(app, run);
+  REQUIRE(app.request(run_req("start", "r1"))["type"] == "ok");
+  watcher.pushes();
+
+  struct Seen {
+    uint64_t at;
+    std::string state;
+    uint64_t bytes_sent;
+  };
+  std::vector<Seen> seen;
+  for (uint64_t t = 0; t < 8000 && box.state() != BoxState::Done; t += 10) {
+    box.advance(10);
+    if (t % 5000 == 0) REQUIRE(watcher.request(R"({"type":"state"})")["type"] == "ok");
+    for (const JsonDocument &p : watcher.pushes()) {
+      if (p["type"] == "state") seen.push_back({box.now(), p["state"].as<std::string>(), p["bytes_sent"].as<uint64_t>()});
+    }
+  }
+  REQUIRE(box.state() == BoxState::Done);
+  size_t progress = 0;
+  std::vector<uint64_t> progress_at;
+  for (size_t i = 1; i < seen.size(); i++) {
+    if (seen[i].state != seen[i - 1].state) continue;
+    CHECK(seen[i].bytes_sent > seen[i - 1].bytes_sent);
+    progress++;
+    progress_at.push_back(seen[i].at);
+  }
+  CHECK(progress >= 12);  // about 4 a second for 4 to 5 s
+  for (size_t i = 1; i < progress_at.size(); i++) CHECK(progress_at[i] - progress_at[i - 1] >= 250);
+  // The push that changes the state carries the newest bytes_sent.
+  REQUIRE(!seen.empty());
+  CHECK(seen.back().state == "done");
+  CHECK(seen.back().bytes_sent == run.whole.size());
+}
+
 TEST_CASE("data_frame_without_chunk_closes") {
   TestBox box;
   TestApp app(box, test_key(1));
@@ -463,7 +506,7 @@ TEST_CASE("chunk_reads_all_its_data_frames_before_answering") {
   TestBox box;
   TestApp app(box, test_key(1));
   // packed_size 65519 is two frames: 65518 bytes and 1 byte.
-  app.send_json(R"({"type":"chunk","req":5,"run_id":"r","index":0,"size":9,"packed_size":65519,"sha256":"aa"})");
+  app.send_json(R"({"type":"chunk","req":5,"run_id":"r","index":0,"size":9,"packed_size":65519,"sha256":"abababababababababababababababababababababababababababababababab"})");
   CHECK(app.answers().empty());
   app.send_plain(0x02, std::vector<uint8_t>(65518, 7));
   CHECK(app.answers().empty());
@@ -474,7 +517,7 @@ TEST_CASE("chunk_reads_all_its_data_frames_before_answering") {
   check_code(answers[0], "unknown_run");  // no run yet
 
   // A frame of the wrong size is still counted as one frame.
-  check_code(app.send_chunk(R"({"type":"chunk","run_id":"r","index":0,"size":9,"packed_size":65519,"sha256":"aa"})",
+  check_code(app.send_chunk(R"({"type":"chunk","run_id":"r","index":0,"size":9,"packed_size":65519,"sha256":"abababababababababababababababababababababababababababababababab"})",
                             {{1}, {2}}),
              "unknown_run");
 
@@ -488,7 +531,7 @@ TEST_CASE("chunk_reads_all_its_data_frames_before_answering") {
   CHECK(answers[0]["req"] == 0);
 
   // packed_size 0 has no data frames.
-  check_code(app.request(R"({"type":"chunk","run_id":"r","index":0,"size":9,"packed_size":0,"sha256":"aa"})"),
+  check_code(app.request(R"({"type":"chunk","run_id":"r","index":0,"size":9,"packed_size":0,"sha256":"abababababababababababababababababababababababababababababababab"})"),
              "unknown_run");
   CHECK(!app.closed());
 }

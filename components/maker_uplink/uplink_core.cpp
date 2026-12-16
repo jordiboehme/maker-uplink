@@ -32,9 +32,12 @@ Core::Core(const Config &config, Driver &driver, Store &store, Random &random, S
       driver_(driver),
       store_(store),
       random_(random),
-      slots_(slots),
       persisted_(load(store)),
-      hold_(persisted_.hold, now_ms) {}
+      hold_(persisted_.hold, now_ms),
+      runs_(driver, slots, config.slot_bytes, config.chunk_max_bytes) {
+  runs_.restore(persisted_.run);
+  if (runs_.take_save()) save();
+}
 
 Core::~Core() {
   for (StoredKey &k : persisted_.keys) sodium_memzero(k.key.data(), k.key.size());
@@ -54,13 +57,17 @@ void Core::on_bytes(ConnId conn, std::span<const uint8_t> bytes, uint64_t now_ms
   Session *s = find(conn);
   if (s == nullptr || s->closed()) return;
   s->feed(bytes, now_ms, *this);
-  if (s->closed()) refresh_presence(now_ms);
+  if (s->closed()) {
+    runs_.release(conn);
+    refresh_presence(now_ms);
+  }
 }
 
 void Core::on_disconnect(ConnId conn, uint64_t now_ms) {
   auto it = std::find_if(sessions_.begin(), sessions_.end(), [&](const auto &s) { return s->id() == conn; });
   if (it == sessions_.end()) return;
   if (pairing_.pending && pairing_.pending->conn == conn) pairing_.pending.reset();
+  runs_.release(conn);
   sessions_.erase(it);
   refresh_presence(now_ms);
 }
@@ -158,6 +165,8 @@ void Core::received(Session &s, std::span<const uint8_t> plaintext, uint64_t now
     const uint64_t frames = *p.packed_size / kMaxDataBytes + (*p.packed_size % kMaxDataBytes != 0 ? 1 : 0);
     if (frames > 0) {
       // The box reads all of them before it answers, whatever the answer is.
+      // A valid chunk may get a slot to read its bytes into.
+      if (p.status == ParseStatus::Ok && !s.pairing) runs_.chunk_begin(s.id(), p);
       s.data_frames_left = frames;
       s.pending_chunk = std::move(p);
       return;
@@ -184,7 +193,7 @@ Core::Route Core::route(RequestType type) {
     case RequestType::ResetDone:
     case RequestType::MachineStopped: return {&Core::on_run_request, true, false};
     case RequestType::Waiting: return {&Core::on_waiting, true, false};
-    case RequestType::Update: return {&Core::on_not_yet, true, false};
+    case RequestType::Update: return {&Core::on_update, true, false};
     case RequestType::Unknown: break;
   }
   return {nullptr, false, false};
@@ -208,17 +217,18 @@ void Core::dispatch(Session &s, const ParsedRequest &p, uint64_t now_ms) {
       (this->*r.handler)(s, p, now_ms);
     }
   }
+  // A chunk is answered: its slot is no longer being read into.
+  if (p.type == RequestType::Chunk) runs_.release(s.id());
   // The answer goes before the pushes it caused, and before pushes that
   // waited for the end of a chunk.
   s.flush_held();
   push_state(now_ms);
+  run_effects();
 }
 
 void Core::chunk_data(Session &s, std::span<const uint8_t> data, uint64_t now_ms) {
-  // No run takes chunks yet, so the data is not kept.
-  (void)s;
-  (void)data;
   (void)now_ms;
+  runs_.chunk_data(s.id(), data);
 }
 
 void Core::on_state(Session &s, const ParsedRequest &p, uint64_t) {
@@ -325,7 +335,7 @@ void Core::on_unpair(Session &s, const ParsedRequest &p, uint64_t now_ms) {
 
 void Core::on_upload(Session &s, const ParsedRequest &p, uint64_t now_ms) {
   if (is_holder(s)) {
-    on_not_yet(s, p, now_ms);
+    answer(s, *p.req, runs_.upload(p));
   } else if (hold_.held()) {
     answer_busy(s, *p.req, now_ms);
   } else {
@@ -333,19 +343,52 @@ void Core::on_upload(Session &s, const ParsedRequest &p, uint64_t now_ms) {
   }
 }
 
-void Core::on_chunk(Session &s, const ParsedRequest &p, uint64_t) {
-  answer_error(s, *p.req, ErrorCode::UnknownRun, "The box has no run with this id.");
+void Core::on_chunk(Session &s, const ParsedRequest &p, uint64_t now_ms) {
+  answer(s, *p.req, runs_.chunk_end(s.id(), p, now_ms));
 }
 
-void Core::on_run_request(Session &s, const ParsedRequest &p, uint64_t) {
-  answer_error(s, *p.req, ErrorCode::State, "The box has no run.");
+void Core::on_run_request(Session &s, const ParsedRequest &p, uint64_t now_ms) {
+  // Only the holder may start and resume. Pause, stop, reset_done and
+  // machine_stopped need no hold.
+  switch (p.type) {
+    case RequestType::Start: answer(s, *p.req, runs_.start(p, is_holder(s))); break;
+    case RequestType::Pause: answer(s, *p.req, runs_.pause(p)); break;
+    case RequestType::Resume: answer(s, *p.req, runs_.resume(p, is_holder(s))); break;
+    case RequestType::Stop: answer(s, *p.req, runs_.stop(p, now_ms)); break;
+    case RequestType::ResetDone: answer(s, *p.req, runs_.reset_done(p)); break;
+    case RequestType::MachineStopped: answer(s, *p.req, runs_.machine_stopped(p, now_ms)); break;
+    default: answer_error(s, *p.req, ErrorCode::BadRequest, "The request is not valid."); break;
+  }
 }
 
-void Core::on_not_yet(Session &s, const ParsedRequest &p, uint64_t) {
-  answer_error(s, *p.req, ErrorCode::State, "The box cannot do this yet.");
+void Core::on_update(Session &s, const ParsedRequest &p, uint64_t) {
+  OkExtras extras;
+  extras.has_available = true;  // the hub knows of updates; the core says none
+  if (p.action == "check") {
+    answer_ok(s, *p.req, extras);
+  } else if (p.action == "install") {
+    if (runs_.active()) {
+      answer_error(s, *p.req, ErrorCode::Update, "The box does not update during a run.");
+      return;
+    }
+    update_requested_ = true;
+    answer_ok(s, *p.req, extras);
+  } else {
+    answer_error(s, *p.req, ErrorCode::BadRequest, "The action must be check or install.");
+  }
 }
 
 // Answers and pushes -----------------------------------------------------------
+
+void Core::answer(Session &s, uint32_t req, const RunMachine::Outcome &outcome) {
+  if (outcome.error) {
+    answer_error(s, req, *outcome.error, outcome.message);
+    return;
+  }
+  OkExtras extras;
+  extras.duplicate = outcome.duplicate;
+  answer_ok(s, req, extras);
+}
 
 void Core::answer_ok(Session &s, uint32_t req, const OkExtras &extras) { s.send_json(encode_ok(req, extras)); }
 
@@ -373,9 +416,26 @@ void Core::push_state(uint64_t now_ms) {
   }
 }
 
+void Core::run_effects() {
+  if (runs_.take_save()) save();
+  const std::optional<uint32_t> want = runs_.take_want();
+  if (!want) return;
+  // To every connection: sending chunks needs no hold. The box sends it once.
+  StateView v;
+  runs_.fill(v);
+  const std::string text = encode_want(v.run_id.value_or(""), *want);
+  for (const auto &s : sessions_) s->push(text);
+}
+
+void Core::release_closed() {
+  for (const auto &s : sessions_) {
+    if (s->closed()) runs_.release(s->id());
+  }
+}
+
 StateView Core::state_view() const {
   StateView v;
-  v.state = state_;
+  runs_.fill(v);
   v.holder = hold_.view();
   v.waiting = waiting_;
   return v;
@@ -393,12 +453,13 @@ void Core::on_press(Press press, uint64_t now_ms) {
     case Press::Short: short_press(now_ms); break;
   }
   push_state(now_ms);
+  run_effects();
 }
 
 void Core::short_press(uint64_t now_ms) {
   // One thing, in this order (protocol.md "Holding").
   if (confirm_pair()) return;
-  // Task 6: else pause a running or stalled run.
+  if (runs_.press_pause()) return;
   (void)button_event(now_ms);
 }
 
@@ -471,23 +532,28 @@ void Core::expire_pairing(uint64_t now_ms) {
 
 void Core::on_machine_connected(const MachineInfo &machine, uint64_t now_ms) {
   machine_ = machine;
-  if (state_ == BoxState::NoMachine) state_ = BoxState::Idle;
+  runs_.machine_connected();
   push_state(now_ms);
+  run_effects();
 }
 
 void Core::on_machine_disconnected(uint64_t now_ms) {
   machine_.reset();
-  state_ = BoxState::NoMachine;
+  runs_.machine_disconnected(now_ms);
   push_state(now_ms);
+  run_effects();
 }
 
 void Core::tick(uint64_t now_ms) {
   for (const auto &s : sessions_) {
     if (!s->closed() && now_ms >= s->last_frame_ms() && now_ms - s->last_frame_ms() >= kIdleCloseMs) s->close();
   }
+  release_closed();
   expire_pairing(now_ms);
+  runs_.tick(now_ms);
   refresh_presence(now_ms);
   push_state(now_ms);
+  run_effects();
 }
 
 Snapshot Core::snapshot() const {
@@ -496,6 +562,7 @@ Snapshot Core::snapshot() const {
   snap.pairing_open = pairing_.window_set();
   snap.key_count = persisted_.keys.size();
   snap.connections = admitted_count();
+  snap.update_requested = update_requested_;
   return snap;
 }
 
@@ -535,19 +602,11 @@ void Core::refresh_presence(uint64_t now_ms) {
   hold_.set_present(present, now_ms);
 }
 
-bool Core::run_active() const {
-  switch (state_) {
-    case BoxState::Loaded:
-    case BoxState::Running:
-    case BoxState::Stalled:
-    case BoxState::Paused:
-    case BoxState::Sent: return true;
-    default: return false;
-  }
-}
+bool Core::run_active() const { return runs_.active(); }
 
 void Core::save() {
   persisted_.hold = hold_.stored();
+  persisted_.run = runs_.stored();
   // A failed save keeps the state in memory; the next change tries again.
   (void)store_.save(persisted_);
 }

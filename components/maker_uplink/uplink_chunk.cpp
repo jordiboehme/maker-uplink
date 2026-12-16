@@ -150,7 +150,7 @@ struct CheckState {
 }  // namespace
 
 CheckResult check_chunk(std::span<const uint8_t> packed, uint64_t size, std::span<const uint8_t, 32> sha256,
-                        const Driver &driver, bool last_chunk) {
+                        const Driver &driver, bool last_chunk, crypto_hash_sha256_state *run_hash) {
   if (size == 0) return CheckResult::fail(CheckFailure::BadSize);
   // The one working area: a fixed size, whatever `size` and `packed` are.
   CheckState *raw = new (std::nothrow) CheckState(packed, driver, last_chunk);
@@ -166,6 +166,7 @@ CheckResult check_chunk(std::span<const uint8_t> packed, uint64_t size, std::spa
     if (out.size() > size - produced) return CheckResult::fail(CheckFailure::TooLong);
     produced += out.size();
     crypto_hash_sha256_update(&st->sha, out.data(), out.size());
+    if (run_hash != nullptr) crypto_hash_sha256_update(run_hash, out.data(), out.size());
     if (!st->splitter.push(out, st->sink)) {
       return CheckResult::fail(st->sink.refused() ? CheckFailure::NotAllowed : CheckFailure::BadCommand);
     }

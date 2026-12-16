@@ -237,10 +237,10 @@ impl FakeBox {
         self.shared.with(|inner| inner.machine.state_msg())
     }
 
-    /// Power off and on: every connection drops, the pairing window, the
-    /// holder and the waiting step are gone. A run that was running, stalled,
-    /// paused or sent is `failed` with the reason `interrupted`; a loaded run
-    /// is dropped. Keys and results stay.
+    /// Power off and on: every connection drops, the pairing window and the
+    /// waiting step are gone. A run that was running, stalled, paused or sent
+    /// is `failed` with the reason `interrupted`; a loaded run is dropped.
+    /// Keys, the hold, results and the reset mark stay.
     pub fn power_cycle(&self) {
         self.shared.with(|inner| {
             inner.drop_all();

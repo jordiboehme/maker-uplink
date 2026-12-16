@@ -7,6 +7,7 @@
 #include <string>
 
 #include "harness.h"
+#include "runs.h"
 #include "uplink_hold.h"
 
 using namespace maker_uplink::core;
@@ -90,26 +91,34 @@ TEST_CASE("same_holder_id_rehold_after_reconnect") {
 
 TEST_CASE("until_rehold_start_resume_get_state_upload_busy_waiting_not_holder") {
   TestBox box;
+  box.plug();
+  const TestRun run = make_run("r1", 3, 20000);
   {
     TestApp a(box, test_key(1));
     CHECK(a.request(hold_json("h1"))["type"] == "ok");
+    load(a, run);
   }
   TestApp back(box, test_key(1));
-  check_code(back.request(R"({"type":"start","run_id":"r1"})"), "state");
-  check_code(back.request(R"({"type":"resume","run_id":"r1"})"), "state");
-  check_busy(back.request(R"({"type":"upload","run_id":"r1","name":"n","kind":"stream","size":3,"sha256":"aa",)"
-                          R"("chunks":1})"),
-             "h1");
+  check_code(back.request(run_req("start", "r1")), "state");
+  CHECK(box.state() == BoxState::Loaded);
+  check_busy(back.request(make_run("r2", 1).upload_json()), "h1");
   check_code(back.request(kWait), "not_holder");
   CHECK(back.request(R"({"type":"state"})")["type"] == "ok");
-
-  // After the hold again, the connection holds the box.
+  // Pause and stop need no hold.
   CHECK(back.request(hold_json("h1"))["type"] == "ok");
-  CHECK(back.request(kWait)["type"] == "ok");
-  const JsonDocument upload = back.request(
-      R"({"type":"upload","run_id":"r1","name":"n","kind":"stream","size":3,"sha256":"aa","chunks":1})");
-  CHECK(upload["code"] != "busy");
-  CHECK(upload["code"] != "not_holder");
+  CHECK(back.request(run_req("start", "r1"))["type"] == "ok");
+  CHECK(back.request(run_req("pause", "r1"))["type"] == "ok");
+
+  // A new connection of the same holder: resume waits for the hold.
+  back.disconnect();
+  TestApp third(box, test_key(1));
+  check_code(third.request(run_req("resume", "r1")), "state");
+  CHECK(box.state() == BoxState::Paused);
+  CHECK(third.request(hold_json("h1"))["type"] == "ok");
+  CHECK(third.request(kWait)["type"] == "ok");
+  CHECK(third.request(run_req("resume", "r1"))["type"] == "ok");
+  CHECK(box.state() != BoxState::Paused);
+  CHECK(third.request(run_req("stop", "r1"))["type"] == "ok");
 }
 
 TEST_CASE("upload_without_any_hold_gets_not_holder") {
@@ -193,8 +202,7 @@ TEST_CASE("take_over_refused_at_29_min_59_s") {
 }
 
 TEST_CASE("take_over_refused_while_loaded") {
-  // No run can be loaded through the core yet, so this checks the hold rule
-  // itself: an active run refuses the take-over.
+  // The hold rule itself: an active run refuses the take-over.
   Hold hold(std::nullopt, 0);
   bool changed = false;
   const Hold::Request h1{"h1", "job-1", "Job 1", "App 1", false};
@@ -212,6 +220,37 @@ TEST_CASE("take_over_refused_while_loaded") {
   CHECK(changed);
   CHECK(hold.is_holder("h2"));
   CHECK(!hold.away_s(later).has_value());
+}
+
+TEST_CASE("take_over_refused_while_a_run_is_active_in_the_core") {
+  // A loaded run goes back to idle after 60 s, long before the 30 minutes, so
+  // the core-level check uses a paused run.
+  TestBox box;
+  box.plug();
+  const TestRun run = make_run("r1", 3, 20000);
+  auto a = std::make_unique<TestApp>(box, test_key(1));
+  CHECK(a->request(hold_json("h1"))["type"] == "ok");
+  load(*a, run);
+  a->disconnect();
+  TestApp b(box, test_key(2));
+  check_busy(b.request(hold_json("h2", "job-2", true)), "h1");
+
+  TestApp back(box, test_key(1));
+  CHECK(back.request(hold_json("h1"))["type"] == "ok");
+  CHECK(back.request(run_req("start", "r1"))["type"] == "ok");
+  CHECK(back.request(run_req("pause", "r1"))["type"] == "ok");
+  back.disconnect();
+  b.disconnect();
+  box.advance(30 * kMinute);
+  REQUIRE(box.state() == BoxState::Paused);
+
+  TestApp c(box, test_key(2));
+  const JsonDocument busy = c.request(hold_json("h2", "job-2", true));
+  check_busy(busy, "h1");
+  CHECK(busy["away_s"] == 1800);
+  // Anyone may stop. Then no run is active and the take-over works.
+  CHECK(c.request(run_req("stop", "r1"))["type"] == "ok");
+  CHECK(c.request(hold_json("h2", "job-2", true))["type"] == "ok");
 }
 
 TEST_CASE("old_holder_gets_busy_after_take_over") {

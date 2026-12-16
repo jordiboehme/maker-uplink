@@ -35,6 +35,10 @@ class TestDriver : public Driver {
 
   // The next write (and every one after it) fails, until end_run().
   void fail_next_write() { failed_ = true; }
+  // A new speed, from now on.
+  void set_rate(uint64_t bytes_per_second) { rate_ = bytes_per_second == 0 ? 1 : bytes_per_second; }
+  // Calls of offer() since the start, also those that took nothing.
+  uint64_t offers() const { return offers_; }
   // Bytes this run took, and their SHA-256.
   uint64_t total() const { return total_; }
   std::array<uint8_t, 32> sha256() const;
@@ -50,6 +54,7 @@ class TestDriver : public Driver {
   uint64_t credit_ = 0;       // byte-milliseconds not yet turned into a byte
   uint64_t last_byte_ms_ = 0;
   bool failed_ = false;
+  uint64_t offers_ = 0;
   struct Sha;  // the SHA-256 state, kept out of this header
   std::unique_ptr<Sha> sha_;
 };

@@ -54,6 +54,15 @@ void TestBox::advance(uint64_t ms) {
   core_->tick(now_);
 }
 
+void TestBox::plug() { core_->on_machine_connected(MachineInfo{0x0b4d, 0x1137, "Test plotter"}, now_); }
+
+void TestBox::unplug() { core_->on_machine_disconnected(now_); }
+
+void TestBox::restart() {
+  core_.reset();
+  core_ = std::make_unique<Core>(test_config(), driver, store, random, slots, now_);
+}
+
 // TestApp ---------------------------------------------------------------------
 
 TestApp::TestApp(TestBox &box, bool raw) : box_(box), raw_(raw) { id_ = box_.core().on_connect(box_.now()); }

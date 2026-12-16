@@ -26,7 +26,7 @@ ctest --test-dir build/core --output-on-failure
 
 `UPLINK_SANITIZE=ON` adds AddressSanitizer and UndefinedBehaviorSanitizer. Use `-DCMAKE_BUILD_TYPE=Release` without it for the plain build.
 
-The suites `session`, `hold` and `hostile` are ctest entries of their own, so `ctest -R hold` runs only that suite. `uplink_core_tests` runs the rest. `core/tests/harness.h` has a box on a test clock and in-memory apps that do the intro, the handshake and requests like a real app.
+The suites `session`, `hold`, `hostile`, `pairing`, `run` and `persist` are ctest entries of their own, so `ctest -R hold` runs only that suite. `uplink_core_tests` runs the rest. `core/tests/harness.h` has a box on a test clock and in-memory apps that do the intro, the handshake and requests like a real app. `core/tests/runs.h` cuts test runs into chunks and sends them.
 
 ## Licence
 

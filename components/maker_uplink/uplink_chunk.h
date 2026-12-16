@@ -15,6 +15,9 @@
 
 #include "uplink_ports.h"
 
+// libsodium's SHA-256 state (sodium.h), kept out of this header.
+struct crypto_hash_sha256_state;
+
 namespace maker_uplink::core {
 
 // No GPGL command comes near this length. A longer one fails the check.
@@ -80,8 +83,12 @@ struct CheckResult {
 
 // Pass 1. Everything in point 3 to 7 of "The chunk check" in docs/protocol.md.
 // Points 1 and 2 (packed_size, slot size, frames) belong to the caller.
+// When run_hash is given, the raw bytes are added to it as they are unpacked
+// (the whole-run hash); the caller passes a copy and keeps it only when the
+// chunk passed.
 CheckResult check_chunk(std::span<const uint8_t> packed, uint64_t size,
-                        std::span<const uint8_t, 32> sha256, const Driver &driver, bool last_chunk);
+                        std::span<const uint8_t, 32> sha256, const Driver &driver, bool last_chunk,
+                        crypto_hash_sha256_state *run_hash = nullptr);
 
 // Pass 2. Unpacks a chunk that passed the check, one whole command per call.
 class ChunkReader {

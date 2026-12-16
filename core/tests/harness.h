@@ -66,6 +66,23 @@ class TestBox {
   uint64_t now() const { return now_; }
   // Moves the clock on and ticks the core.
   void advance(uint64_t ms);
+  // Ticks every `step` ms until done() is true or `max_ms` passed. True when
+  // done() became true.
+  template <typename F>
+  bool advance_until(F done, uint64_t max_ms = 60000, uint64_t step = 1) {
+    for (uint64_t t = 0; t < max_ms; t += step) {
+      if (done()) return true;
+      advance(step);
+    }
+    return done();
+  }
+  // Plugs the test plotter in, or pulls it out.
+  void plug();
+  void unplug();
+  // A power loss: the core is built again from the store. Every TestApp of
+  // the old core must be gone first (the new core gives out the same ids).
+  void restart();
+  core::BoxState state() { return core_->snapshot().state.state; }
 
   MemStore store;
   core::TestDriver driver{1000000};

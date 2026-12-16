@@ -36,6 +36,8 @@ struct StoredKey {
 struct StoredRun {
   std::string run_id;
   std::string run_name;
+  uint64_t size = 0;    // bytes_total
+  uint32_t chunks = 0;  // chunks_total
   BoxState state = BoxState::Idle;
   std::string reason;
   bool started = false;

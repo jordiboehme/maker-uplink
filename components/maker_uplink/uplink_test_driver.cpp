@@ -30,17 +30,21 @@ void TestDriver::advance(uint64_t now_ms) {
   if (waiting == 0) {
     credit_ = 0;  // an idle machine does not save up speed
   } else {
-    // credit_ is in byte-milliseconds: `rate_` bytes a second is rate_ per 1000 ms.
-    const uint64_t before = credit_;
-    credit_ += rate_ * (now_ms - last_ms_);
-    const uint64_t can = credit_ / 1000;
-    if (can >= waiting) {
-      // The buffer ran dry in this span. Find the millisecond it did.
-      const uint64_t need = waiting * 1000 - before;
-      last_byte_ms_ = last_ms_ + (need + rate_ - 1) / rate_;
+    // credit_ is in byte-milliseconds: `rate_` bytes a second is rate_ per
+    // 1000 ms. The buffer holds at most kBufferBytes, so `need` is small, and
+    // rate_ * elapsed is only formed when elapsed is below the time the
+    // buffer needs to run dry: it cannot wrap.
+    const uint64_t need = waiting * 1000 - credit_;
+    const uint64_t dry_after = need / rate_ + (need % rate_ != 0 ? 1 : 0);
+    const uint64_t elapsed = now_ms - last_ms_;
+    if (elapsed >= dry_after) {
+      // The buffer ran dry in this span, at this millisecond.
+      last_byte_ms_ = last_ms_ + dry_after;
       drained_ = total_;
       credit_ = 0;
     } else {
+      credit_ += rate_ * elapsed;
+      const uint64_t can = credit_ / 1000;
       drained_ += can;
       credit_ -= can * 1000;
     }
@@ -49,6 +53,7 @@ void TestDriver::advance(uint64_t now_ms) {
 }
 
 size_t TestDriver::offer(std::span<const uint8_t> bytes, uint64_t now_ms) {
+  offers_++;
   advance(now_ms);
   if (failed_) return 0;
   const uint64_t waiting = total_ - drained_;
@@ -70,7 +75,7 @@ bool TestDriver::machine_idle(uint64_t now_ms) {
   advance(now_ms);
   if (drained_ != total_) return false;
   if (total_ == 0) return true;
-  return now_ms >= last_byte_ms_ + 500;
+  return last_ms_ >= last_byte_ms_ + 500;  // last_ms_: now_ms, but never back in time
 }
 
 void TestDriver::end_run() { failed_ = false; }
