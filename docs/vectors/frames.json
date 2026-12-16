@@ -1,0 +1,41 @@
+{
+  "pairing_psk_hex": "1b35f146135d6de6b7c7b6d5a46a6e90c562d31d319070eb1138a3527cf34e58",
+  "frames": [
+    {
+      "name": "json request: state",
+      "kind": 1,
+      "payload_hex": "7b2274797065223a227374617465222c22726571223a317d",
+      "plaintext_hex": "017b2274797065223a227374617465222c22726571223a317d"
+    },
+    {
+      "name": "json answer: ok",
+      "kind": 1,
+      "payload_hex": "7b2274797065223a226f6b222c22726571223a317d",
+      "plaintext_hex": "017b2274797065223a226f6b222c22726571223a317d"
+    },
+    {
+      "name": "json with non-ASCII text",
+      "kind": 1,
+      "payload_hex": "7b2274797065223a22686f6c64222c22726571223a322c226a6f625f6964223a226a31222c226a6f625f6e616d65223a224772c3bcc39f6520617573204bc3b66c6e222c22686f6c6465725f6964223a226831222c22686f6c6465725f6e616d65223a22466c61744372616674227d",
+      "plaintext_hex": "017b2274797065223a22686f6c64222c22726571223a322c226a6f625f6964223a226a31222c226a6f625f6e616d65223a224772c3bcc39f6520617573204bc3b66c6e222c22686f6c6465725f6964223a226831222c22686f6c6465725f6e616d65223a22466c61744372616674227d"
+    },
+    {
+      "name": "data frame: one GPGL command with ETX",
+      "kind": 2,
+      "payload_hex": "4d302c3003",
+      "plaintext_hex": "024d302c3003"
+    },
+    {
+      "name": "data frame: binary bytes",
+      "kind": 2,
+      "payload_hex": "000102feff",
+      "plaintext_hex": "02000102feff"
+    },
+    {
+      "name": "data frame: empty payload",
+      "kind": 2,
+      "payload_hex": "",
+      "plaintext_hex": "02"
+    }
+  ]
+}

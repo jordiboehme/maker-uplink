@@ -91,6 +91,6 @@ Do you want to support another board? Add a file in `boards/` and an entry in `b
 
 ## Licence
 
-The firmware is [GPL-3.0](LICENSE), because it's built on ESPHome. The installer page ships [ESP Web Tools](https://github.com/esphome/esp-web-tools) (Apache-2.0), [IBM Plex](web/assets/fonts/OFL.txt) (OFL-1.1) and [Lucide](web/assets/icons/LICENSE) icons (ISC).
+The firmware is [GPL-3.0](LICENSE), because it's built on ESPHome. The protocol ([`docs/protocol.md`](docs/protocol.md) and its test vectors) and the client crate (`client/`, added later) are MIT OR Apache-2.0. The installer page ships [ESP Web Tools](https://github.com/esphome/esp-web-tools) (Apache-2.0), [IBM Plex](web/assets/fonts/OFL.txt) (OFL-1.1) and [Lucide](web/assets/icons/LICENSE) icons (ISC).
 
 Maker Uplink is not connected to Silhouette America. Silhouette and Cameo are their trademarks.

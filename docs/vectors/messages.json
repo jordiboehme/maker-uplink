@@ -1,0 +1,547 @@
+[
+  {
+    "name": "hello",
+    "direction": "box",
+    "message": {
+      "type": "hello",
+      "protocol": 1,
+      "box": {
+        "id": "a1b2c3d4e5f6",
+        "name": "Workshop plotter",
+        "firmware": "0.1.0",
+        "board": "esp32-s3"
+      },
+      "limits": {
+        "slots": 2,
+        "slot_bytes": 2097152,
+        "chunk_max_bytes": 8388608
+      },
+      "kems": [
+        "ML-KEM-1024"
+      ],
+      "driver": {
+        "name": "silhouette-gpgl",
+        "framing": "gpgl"
+      },
+      "machine": {
+        "connected": true,
+        "vendor": 1111,
+        "product": 4172,
+        "name": "Silhouette Cameo 2"
+      },
+      "state": {
+        "type": "state",
+        "state": "idle",
+        "run_id": null,
+        "run_name": null,
+        "bytes_total": 0,
+        "bytes_sent": 0,
+        "chunks_total": 0,
+        "chunk_next": null,
+        "reason": null,
+        "holder": null,
+        "waiting": null
+      }
+    }
+  },
+  {
+    "name": "hello, no machine plugged in",
+    "direction": "box",
+    "message": {
+      "type": "hello",
+      "protocol": 1,
+      "box": {
+        "id": "a1b2c3d4e5f6",
+        "name": "Workshop plotter",
+        "firmware": "0.1.0",
+        "board": "esp32-s3"
+      },
+      "limits": {
+        "slots": 2,
+        "slot_bytes": 2097152,
+        "chunk_max_bytes": 8388608
+      },
+      "kems": [
+        "ML-KEM-1024"
+      ],
+      "driver": {
+        "name": "test",
+        "framing": "gpgl"
+      },
+      "machine": {
+        "connected": false,
+        "vendor": null,
+        "product": null,
+        "name": null
+      },
+      "state": {
+        "type": "state",
+        "state": "no_machine",
+        "run_id": null,
+        "run_name": null,
+        "bytes_total": 0,
+        "bytes_sent": 0,
+        "chunks_total": 0,
+        "chunk_next": null,
+        "reason": null,
+        "holder": null,
+        "waiting": null
+      }
+    }
+  },
+  {
+    "name": "state push, running",
+    "direction": "box",
+    "message": {
+      "type": "state",
+      "state": "running",
+      "run_id": "run-1",
+      "run_name": "Cards",
+      "bytes_total": 1000,
+      "bytes_sent": 250,
+      "chunks_total": 4,
+      "chunk_next": 3,
+      "reason": null,
+      "holder": {
+        "job_id": "job-1",
+        "job_name": "Birthday cards",
+        "holder_name": "FlatCraft on Anna's Mac"
+      },
+      "waiting": null
+    }
+  },
+  {
+    "name": "state push, waiting for the person",
+    "direction": "box",
+    "message": {
+      "type": "state",
+      "state": "loaded",
+      "run_id": "run-1",
+      "run_name": "Cards",
+      "bytes_total": 1000,
+      "bytes_sent": 0,
+      "chunks_total": 2,
+      "chunk_next": null,
+      "reason": null,
+      "holder": {
+        "job_id": "job-1",
+        "job_name": "Birthday cards",
+        "holder_name": "FlatCraft on Anna's Mac"
+      },
+      "waiting": {
+        "wait_id": "w-7",
+        "job": "Birthday cards",
+        "step": "Load the red card stock",
+        "actions": [
+          "continue"
+        ]
+      }
+    }
+  },
+  {
+    "name": "state push, failed",
+    "direction": "box",
+    "message": {
+      "type": "state",
+      "state": "failed",
+      "run_id": "run-1",
+      "run_name": "Cards",
+      "bytes_total": 1000,
+      "bytes_sent": 250,
+      "chunks_total": 4,
+      "chunk_next": null,
+      "reason": "interrupted",
+      "holder": {
+        "job_id": "job-1",
+        "job_name": "Birthday cards",
+        "holder_name": "FlatCraft on Anna's Mac"
+      },
+      "waiting": null
+    }
+  },
+  {
+    "name": "want",
+    "direction": "box",
+    "message": {
+      "type": "want",
+      "run_id": "run-1",
+      "index": 3
+    }
+  },
+  {
+    "name": "event, button",
+    "direction": "box",
+    "message": {
+      "type": "event",
+      "source": "button",
+      "action": "continue",
+      "wait_id": "w-7"
+    }
+  },
+  {
+    "name": "event, home assistant",
+    "direction": "box",
+    "message": {
+      "type": "event",
+      "source": "home_assistant",
+      "action": "continue",
+      "wait_id": "w-7"
+    }
+  },
+  {
+    "name": "pair_wait",
+    "direction": "box",
+    "message": {
+      "type": "pair_wait"
+    }
+  },
+  {
+    "name": "paired",
+    "direction": "box",
+    "message": {
+      "type": "paired",
+      "key_id": "000102030405060708090a0b0c0d0e0f",
+      "box_random": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=",
+      "ct": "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"
+    }
+  },
+  {
+    "name": "pair_failed, timeout",
+    "direction": "box",
+    "message": {
+      "type": "pair_failed",
+      "reason": "timeout"
+    }
+  },
+  {
+    "name": "pair_failed, full",
+    "direction": "box",
+    "message": {
+      "type": "pair_failed",
+      "reason": "full"
+    }
+  },
+  {
+    "name": "pair_failed, closed",
+    "direction": "box",
+    "message": {
+      "type": "pair_failed",
+      "reason": "closed"
+    }
+  },
+  {
+    "name": "answer ok",
+    "direction": "box",
+    "message": {
+      "type": "ok",
+      "req": 1
+    }
+  },
+  {
+    "name": "answer ok with state",
+    "direction": "box",
+    "message": {
+      "type": "state",
+      "state": "idle",
+      "run_id": null,
+      "run_name": null,
+      "bytes_total": 0,
+      "bytes_sent": 0,
+      "chunks_total": 0,
+      "chunk_next": null,
+      "reason": null,
+      "holder": null,
+      "waiting": null,
+      "req": 2
+    }
+  },
+  {
+    "name": "answer ok with update check",
+    "direction": "box",
+    "message": {
+      "type": "ok",
+      "req": 3,
+      "available": "0.2.0"
+    }
+  },
+  {
+    "name": "answer ok, duplicate chunk",
+    "direction": "box",
+    "message": {
+      "type": "ok",
+      "req": 4,
+      "duplicate": true
+    }
+  },
+  {
+    "name": "answer error bad_request",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 10,
+      "code": "bad_request",
+      "message": "Example message for bad_request."
+    }
+  },
+  {
+    "name": "answer error unknown_type",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 11,
+      "code": "unknown_type",
+      "message": "Example message for unknown_type."
+    }
+  },
+  {
+    "name": "answer error state",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 12,
+      "code": "state",
+      "message": "Example message for state."
+    }
+  },
+  {
+    "name": "answer error busy",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 13,
+      "code": "busy",
+      "message": "Example message for busy.",
+      "holder": {
+        "job_id": "job-1",
+        "job_name": "Birthday cards",
+        "holder_name": "FlatCraft on Anna's Mac"
+      }
+    }
+  },
+  {
+    "name": "answer error not_holder",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 14,
+      "code": "not_holder",
+      "message": "Example message for not_holder."
+    }
+  },
+  {
+    "name": "answer error chunk_check",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 15,
+      "code": "chunk_check",
+      "message": "Example message for chunk_check."
+    }
+  },
+  {
+    "name": "answer error run_check",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 16,
+      "code": "run_check",
+      "message": "Example message for run_check."
+    }
+  },
+  {
+    "name": "answer error kind",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 17,
+      "code": "kind",
+      "message": "Example message for kind."
+    }
+  },
+  {
+    "name": "answer error unknown_run",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 18,
+      "code": "unknown_run",
+      "message": "Example message for unknown_run."
+    }
+  },
+  {
+    "name": "answer error update",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 19,
+      "code": "update",
+      "message": "Example message for update."
+    }
+  },
+  {
+    "name": "answer error kem",
+    "direction": "box",
+    "message": {
+      "type": "error",
+      "req": 20,
+      "code": "kem",
+      "message": "Example message for kem."
+    }
+  },
+  {
+    "name": "state",
+    "direction": "app",
+    "message": {
+      "type": "state",
+      "req": 1
+    }
+  },
+  {
+    "name": "pair",
+    "direction": "app",
+    "message": {
+      "type": "pair",
+      "req": 2,
+      "app_name": "FlatCraft on Anna's Mac",
+      "kem": "ML-KEM-1024",
+      "ek": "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"
+    }
+  },
+  {
+    "name": "unpair",
+    "direction": "app",
+    "message": {
+      "type": "unpair",
+      "req": 3
+    }
+  },
+  {
+    "name": "hold",
+    "direction": "app",
+    "message": {
+      "type": "hold",
+      "req": 4,
+      "job_id": "job-1",
+      "job_name": "Birthday cards",
+      "holder_id": "7f3c9a1e2b4d5a60",
+      "holder_name": "FlatCraft on Anna's Mac"
+    }
+  },
+  {
+    "name": "release",
+    "direction": "app",
+    "message": {
+      "type": "release",
+      "req": 5,
+      "job_id": "job-1",
+      "holder_id": "7f3c9a1e2b4d5a60"
+    }
+  },
+  {
+    "name": "upload",
+    "direction": "app",
+    "message": {
+      "type": "upload",
+      "req": 6,
+      "run_id": "run-1",
+      "name": "Cards",
+      "kind": "stream",
+      "size": 1000,
+      "sha256": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+      "chunks": 4
+    }
+  },
+  {
+    "name": "chunk (followed by data frames)",
+    "direction": "app",
+    "message": {
+      "type": "chunk",
+      "req": 7,
+      "run_id": "run-1",
+      "index": 0,
+      "size": 300,
+      "packed_size": 120,
+      "sha256": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+    }
+  },
+  {
+    "name": "start",
+    "direction": "app",
+    "message": {
+      "type": "start",
+      "req": 8,
+      "run_id": "run-1"
+    }
+  },
+  {
+    "name": "pause",
+    "direction": "app",
+    "message": {
+      "type": "pause",
+      "req": 9,
+      "run_id": "run-1"
+    }
+  },
+  {
+    "name": "resume",
+    "direction": "app",
+    "message": {
+      "type": "resume",
+      "req": 10,
+      "run_id": "run-1"
+    }
+  },
+  {
+    "name": "stop",
+    "direction": "app",
+    "message": {
+      "type": "stop",
+      "req": 11,
+      "run_id": "run-1"
+    }
+  },
+  {
+    "name": "waiting, set",
+    "direction": "app",
+    "message": {
+      "type": "waiting",
+      "req": 12,
+      "wait_id": "w-7",
+      "job": "Birthday cards",
+      "step": "Load the red card stock",
+      "actions": [
+        "continue"
+      ]
+    }
+  },
+  {
+    "name": "waiting, clear",
+    "direction": "app",
+    "message": {
+      "type": "waiting",
+      "req": 13,
+      "wait_id": null,
+      "job": "Birthday cards",
+      "step": "",
+      "actions": []
+    }
+  },
+  {
+    "name": "update check",
+    "direction": "app",
+    "message": {
+      "type": "update",
+      "req": 14,
+      "action": "check"
+    }
+  },
+  {
+    "name": "update install",
+    "direction": "app",
+    "message": {
+      "type": "update",
+      "req": 15,
+      "action": "install"
+    }
+  }
+]
