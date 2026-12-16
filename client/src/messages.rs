@@ -211,6 +211,15 @@ pub enum Request {
     Stop {
         run_id: String,
     },
+    /// The person reset the plotter with its own button after a failed or
+    /// stopped run.
+    ResetDone {
+        run_id: String,
+    },
+    /// The person says the plotter stopped moving after a sent run.
+    MachineStopped {
+        run_id: String,
+    },
     Waiting {
         wait_id: Option<String>,
         job: String,

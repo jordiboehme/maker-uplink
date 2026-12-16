@@ -24,6 +24,7 @@
 //!   [`FakeBox::last_chunk_frames`]: what the box saw.
 //! - [`FakeBox::wait_state`], [`FakeBox::wait_pair_pending`],
 //!   [`FakeBox::wait_answer_held`]: wait for a condition, not for a time.
+//! - [`FakeBox::set_plotter_ready`]: keep a run in `sent`.
 //! - [`FakeBox::hold_next_answer`]: answer two requests in the wrong order.
 //! - [`FakeBox::corrupt_next_ct`]: send a broken ML-KEM ciphertext.
 //! - [`FakeBox::drop_after_data_frames`], [`FakeBox::drop_connections`]: lose
@@ -205,6 +206,14 @@ impl FakeBox {
             .with(|inner| inner.machine.set_speed(bytes_per_sec));
     }
 
+    /// Whether the test plotter says it is ready after the last command
+    /// (true at the start). When false, a run stays in `sent` until the app
+    /// sends `machine_stopped` or this is set back to true.
+    pub fn set_plotter_ready(&self, ready: bool) {
+        self.shared
+            .with(|inner| inner.machine.set_plotter_ready(ready));
+    }
+
     /// Every run byte the plotter took, in order.
     pub fn received(&self) -> Vec<u8> {
         self.shared.with(|inner| inner.machine.received().to_vec())
@@ -228,10 +237,8 @@ impl FakeBox {
     }
 
     /// Plug the plotter in or out. Out during a run fails the run with the
-    /// reason `unplugged`. Out and in again after a failed or stopped run
-    /// brings the box back to `idle`: the protocol has no message yet for the
-    /// person to confirm the reset, so the fake box takes the new plug as
-    /// enough.
+    /// reason `unplugged`. After a failed or stopped run, out and in again
+    /// lets the app's `reset_done` bring the box back to `idle`.
     pub fn plug_machine(&self, on: bool) {
         self.shared.with(|inner| {
             let outs = inner.machine.plug_machine(on);

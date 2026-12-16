@@ -546,5 +546,23 @@
       "req": 15,
       "action": "install"
     }
+  },
+  {
+    "name": "reset_done",
+    "direction": "app",
+    "message": {
+      "type": "reset_done",
+      "req": 16,
+      "run_id": "run-1"
+    }
+  },
+  {
+    "name": "machine_stopped",
+    "direction": "app",
+    "message": {
+      "type": "machine_stopped",
+      "req": 17,
+      "run_id": "run-1"
+    }
   }
 ]

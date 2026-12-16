@@ -255,6 +255,9 @@ fn streamed_run_wants_more_and_stalls() {
 
     fb.set_speed(u64::MAX);
     assert!(fb.wait_state(State::Stalled, T));
+    // The client reads frames in order, so after this answer every push the
+    // box sent before it is in the channel.
+    run_req(&conn, Request::State).unwrap();
     let mut wants = Vec::new();
     while let Ok(msg) = conn.pushes().try_recv() {
         if let BoxMsg::Want { run_id, index } = msg {
@@ -820,6 +823,9 @@ fn unplug_during_a_run_fails_it() {
     assert_eq!(fb.state().state, State::Failed);
     assert_eq!(fb.state().reason.as_deref(), Some("unplugged"));
     fb.plug_machine(true);
+    // The plug alone is not enough: the person confirms the reset.
+    assert_eq!(fb.state().state, State::Failed);
+    run_req(&conn, reset_done("r1")).unwrap();
     assert_eq!(fb.state().state, State::Idle);
     fb.plug_machine(false);
     assert_eq!(fb.state().state, State::NoMachine);
@@ -893,4 +899,129 @@ fn finite_speed_finishes() {
     run_req(&conn, start("r1")).unwrap();
     assert!(fb.wait_state(State::Done, T));
     assert_eq!(fb.received(), run);
+}
+
+fn reset_done(run_id: &str) -> Request {
+    Request::ResetDone {
+        run_id: run_id.into(),
+    }
+}
+
+fn machine_stopped(run_id: &str) -> Request {
+    Request::MachineStopped {
+        run_id: run_id.into(),
+    }
+}
+
+#[test]
+fn reset_needs_replug_and_confirm() {
+    let fb = FakeBox::start(config()).unwrap();
+    let a = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    fb.set_speed(0);
+    load(&a, "r1", &p);
+    run_req(&a, start("r1")).unwrap();
+    run_req(
+        &a,
+        Request::Stop {
+            run_id: "r1".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(fb.state().state, State::Stopped);
+    fb.plug_machine(false);
+    fb.plug_machine(true);
+    assert_eq!(fb.state().state, State::Stopped);
+    // Any connection may confirm, no hold needed.
+    let b = open_other(&fb);
+    run_req(&b, reset_done("r1")).unwrap();
+    let state = fb.state();
+    assert_eq!(state.state, State::Idle);
+    assert_eq!(state.reason, None);
+    // A repeat has no second effect.
+    run_req(&b, reset_done("r1")).unwrap();
+    assert_eq!(fb.state().state, State::Idle);
+    // The box takes a new run.
+    upload(&a, "r2", &p).unwrap();
+}
+
+#[test]
+fn reset_without_replug_is_refused() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    hold(&conn, "h1", "Desk").unwrap();
+    upload(&conn, "r1", &p).unwrap();
+    let mut bad = p.chunks[0].clone();
+    bad.sha256[0] ^= 0x01;
+    conn.send_chunk("r1", &bad, T).unwrap_err();
+    assert_eq!(fb.state().state, State::Failed);
+    match run_req(&conn, reset_done("r1")).unwrap_err() {
+        ClientError::Box {
+            code: ErrorCode::State,
+            message,
+            ..
+        } => assert_eq!(
+            message,
+            "Unplug the plotter, reset it with its own button and plug it in again first."
+        ),
+        other => panic!("{other:?}"),
+    }
+    // Unplugged but not plugged in again: still refused.
+    fb.plug_machine(false);
+    assert_eq!(
+        code(run_req(&conn, reset_done("r1")).unwrap_err()),
+        ErrorCode::State
+    );
+    fb.plug_machine(true);
+    assert_eq!(fb.state().state, State::Failed);
+    // Another run id is not this run.
+    assert_eq!(
+        code(run_req(&conn, reset_done("r9")).unwrap_err()),
+        ErrorCode::UnknownRun
+    );
+    run_req(&conn, reset_done("r1")).unwrap();
+    assert_eq!(fb.state().state, State::Idle);
+}
+
+#[test]
+fn machine_stopped_finishes_a_sent_run() {
+    let fb = FakeBox::start(config()).unwrap();
+    let a = open(&fb);
+    let b = open_other(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    // The test plotter does not say it is ready, so the run stays in sent.
+    fb.set_plotter_ready(false);
+    fb.set_speed(0);
+    load(&a, "r1", &p);
+    run_req(&a, start("r1")).unwrap();
+    assert_eq!(
+        code(run_req(&b, machine_stopped("r1")).unwrap_err()),
+        ErrorCode::State
+    );
+    fb.set_speed(u64::MAX);
+    assert!(fb.wait_state(State::Sent, T));
+    assert_eq!(fb.received(), run);
+    // Any connection may say it, no hold needed.
+    run_req(&b, machine_stopped("r1")).unwrap();
+    assert_eq!(fb.state().state, State::Done);
+    run_req(&b, machine_stopped("r1")).unwrap();
+    assert_eq!(fb.state().state, State::Done);
+}
+
+#[test]
+fn plotter_ready_finishes_a_sent_run() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    fb.set_plotter_ready(false);
+    load(&conn, "r1", &p);
+    run_req(&conn, start("r1")).unwrap();
+    assert!(fb.wait_state(State::Sent, T));
+    fb.set_plotter_ready(true);
+    assert!(fb.wait_state(State::Done, T));
 }

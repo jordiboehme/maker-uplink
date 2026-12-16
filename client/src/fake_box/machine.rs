@@ -113,8 +113,12 @@ pub(crate) struct Machine {
     started: HashSet<String>,
 
     plugged: bool,
-    /// The plotter was unplugged while the run was failed or stopped.
-    unplugged_after_end: bool,
+    /// Since the run failed or stopped, the box saw the plotter disconnect.
+    unplugged_since_end: bool,
+    /// ... and connect again after that. `reset_done` needs it.
+    replugged_since_end: bool,
+    /// The test plotter says it is ready after the last command.
+    plotter_ready: bool,
     state: State,
     reason: Option<String>,
     run: Option<Run>,
@@ -204,7 +208,9 @@ impl Machine {
                 .collect(),
             started: HashSet::new(),
             plugged: true,
-            unplugged_after_end: false,
+            unplugged_since_end: false,
+            replugged_since_end: false,
+            plotter_ready: true,
             state: State::Idle,
             reason: None,
             run: None,
@@ -281,6 +287,10 @@ impl Machine {
 
     // ----- Controls of the fake box -----
 
+    pub(crate) fn set_plotter_ready(&mut self, ready: bool) {
+        self.plotter_ready = ready;
+    }
+
     pub(crate) fn set_speed(&mut self, bytes_per_sec: u64) {
         self.speed = bytes_per_sec;
     }
@@ -347,12 +357,9 @@ impl Machine {
         if on {
             match self.state {
                 State::NoMachine => self.set_state(State::Idle, &mut out),
-                // The protocol has no message yet for "the person reset the
-                // plotter", so the fake box takes the new plug as enough.
-                State::Failed | State::Stopped if self.unplugged_after_end => {
-                    self.unplugged_after_end = false;
-                    self.reason = None;
-                    self.set_state(State::Idle, &mut out);
+                // The person still confirms the reset with `reset_done`.
+                State::Failed | State::Stopped if self.unplugged_since_end => {
+                    self.replugged_since_end = true;
                 }
                 _ => {}
             }
@@ -360,9 +367,9 @@ impl Machine {
             match self.state {
                 State::Running | State::Stalled | State::Paused | State::Sent => {
                     self.fail("unplugged", &mut out);
-                    self.unplugged_after_end = true;
+                    self.unplugged_since_end = true;
                 }
-                State::Failed | State::Stopped => self.unplugged_after_end = true,
+                State::Failed | State::Stopped => self.unplugged_since_end = true,
                 State::Idle | State::Loaded | State::Done => {
                     if self.run.as_ref().is_some_and(|r| r.active) {
                         self.drop_run();
@@ -490,7 +497,7 @@ impl Machine {
             Some("pair") if pairing => self.pair(conn, req, msg, now, &mut out),
             Some(
                 "pair" | "unpair" | "hold" | "release" | "upload" | "chunk" | "start" | "pause"
-                | "resume" | "stop" | "waiting" | "update",
+                | "resume" | "stop" | "waiting" | "update" | "reset_done" | "machine_stopped",
             ) if pairing => error(
                 req,
                 "bad_request",
@@ -514,6 +521,8 @@ impl Machine {
             Some("pause") => self.pause(req, msg, &mut out),
             Some("resume") => self.resume(conn, req, msg, &mut out),
             Some("stop") => self.stop(req, msg, &mut out),
+            Some("reset_done") => self.reset_done(req, msg, &mut out),
+            Some("machine_stopped") => self.machine_stopped(req, msg, &mut out),
             Some("waiting") => self.set_waiting(conn, req, msg),
             Some("update") => self.update(req, msg),
             Some(_) => error(
@@ -970,6 +979,47 @@ impl Machine {
         Value::Object(ok(req))
     }
 
+    /// The person reset the plotter. Needs a failed or stopped run and a
+    /// disconnect and connect of the plotter since then.
+    fn reset_done(&mut self, req: u64, msg: &Value, out: &mut Vec<Out>) -> Value {
+        if let Err(e) = self.run_of(req, msg) {
+            return e;
+        }
+        match self.state {
+            State::Failed | State::Stopped if self.replugged_since_end && self.plugged => {
+                self.reason = None;
+                self.unplugged_since_end = false;
+                self.replugged_since_end = false;
+                self.set_state(State::Idle, out);
+            }
+            State::Failed | State::Stopped => {
+                return error(
+                    req,
+                    "state",
+                    "Unplug the plotter, reset it with its own button and plug it in again first.",
+                );
+            }
+            // A repeat after the reset.
+            State::Idle if self.run.as_ref().is_some_and(|r| !r.active) => {}
+            _ => return error(req, "state", "The run did not fail and was not stopped."),
+        }
+        Value::Object(ok(req))
+    }
+
+    /// The person says the plotter stopped moving: a sent run is done.
+    fn machine_stopped(&mut self, req: u64, msg: &Value, out: &mut Vec<Out>) -> Value {
+        if let Err(e) = self.run_of(req, msg) {
+            return e;
+        }
+        match self.state {
+            State::Sent => self.set_state(State::Done, out),
+            // A repeat.
+            State::Done => {}
+            _ => return error(req, "state", "The run is not sent yet."),
+        }
+        Value::Object(ok(req))
+    }
+
     fn set_waiting(&mut self, conn: ConnId, req: u64, msg: &Value) -> Value {
         if !self.is_holder(conn) {
             return error(
@@ -1045,6 +1095,10 @@ impl Machine {
             self.set_state(State::Idle, &mut out);
         }
 
+        if self.state == State::Sent && self.plotter_ready {
+            self.set_state(State::Done, &mut out);
+        }
+
         if self.state == State::Running {
             self.budget = if self.speed == u64::MAX {
                 u128::MAX
@@ -1076,7 +1130,9 @@ impl Machine {
                     // at once.
                     run.active = false;
                     self.set_state(State::Sent, out);
-                    self.set_state(State::Done, out);
+                    if self.plotter_ready {
+                        self.set_state(State::Done, out);
+                    }
                 }
                 return;
             };
@@ -1145,6 +1201,11 @@ impl Machine {
 
     /// Change the state and push it.
     fn set_state(&mut self, state: State, out: &mut Vec<Out>) {
+        if matches!(state, State::Failed | State::Stopped) && state != self.state {
+            // A new end: the plotter must be replugged after it.
+            self.unplugged_since_end = false;
+            self.replugged_since_end = false;
+        }
         self.state = state;
         self.emit(out);
     }
