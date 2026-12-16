@@ -253,7 +253,9 @@ Vector: `docs/vectors/pairing.json`. It has fixed seeds, so every implementation
 
 A job holds the box from its first run to its last. Other paired apps see `busy` with the job's name. They may pause and stop, but not start or resume. The holder sends `release` at the end of the job.
 
-The hold belongs to the `holder_id`, not to a connection. It lasts across a disconnect until `release`. A new connection sends `hold` again with the same `holder_id`; the box accepts it while the hold is still that `holder_id`'s. Until then, on that connection, `start` and `resume` get `state`, `upload` gets `busy`, `waiting` gets `not_holder`, and events do not come. `chunk`, `state`, `pause`, `stop`, `reset_done` and `machine_stopped` need no hold.
+The hold belongs to the `holder_id`, not to a connection. It lasts across a disconnect until `release`, or until it expires (see below). A new connection sends `hold` again with the same `holder_id`; the box accepts it while the hold is still that `holder_id`'s. Until then, on that connection, `start` and `resume` get `state`, `upload` gets `busy`, `waiting` gets `not_holder`, and events do not come. `chunk`, `state`, `pause`, `stop`, `reset_done` and `machine_stopped` need no hold.
+
+A hold ends by itself when no connection has held it for 120 s and no run is active (the state is not `loaded`, `running`, `stalled`, `paused` or `sent`). The box then sends `state` with `holder` null. This frees the box when an app was killed or lost its network and never sent `release`.
 
 A short press on the box does one thing, in this order: it confirms a pairing that waits for it; else it pauses a running or stalled run; else it sends `event` to the holder when a wait with a `wait_id` is set. Otherwise it does nothing.
 

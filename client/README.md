@@ -38,13 +38,12 @@ Type `l` and Enter for a long press. That opens the pairing window. Type `p` and
 In the second terminal pair, then ask for the state and send a file:
 
 ```
-cargo run --features cli --bin uplink -- pair 127.0.0.1:6060 > key.json
+(umask 077; cargo run --features cli --bin uplink -- pair 127.0.0.1:6060 > key.json)
 ```
 
 Now press `p` and Enter in the first terminal to confirm. Then:
 
 ```
-chmod 600 key.json
 cargo run --features cli --bin uplink -- state 127.0.0.1:6060 --key key.json
 cargo run --features cli --bin uplink -- send 127.0.0.1:6060 --key key.json my-run.gpgl
 ```
@@ -55,7 +54,9 @@ Find the box with `uplink list`, or use the address that you know. Hold the butt
 
 The key file holds a secret. Keep it private. `uplink` warns when other users can read it.
 
-`uplink send` holds the box, loads the run, starts it, shows the progress and lets go of the box at the end. It exits with 0 when the run is done and with 1 when it fails. If the connection drops, it stops with a message. It does not reconnect. Use `uplink state` to see what the box does.
+`uplink pair` prints the key to stdout. Save it with `umask 077; uplink pair <addr> > key.json`, so only you can read the file.
+
+`uplink send` holds the box, loads the run, starts it, shows the progress and lets go of the box at the end. It exits with 0 when the run is done and with 1 when it fails. If the connection drops, it opens one new connection, holds again with the same holder id, releases the box and stops with a message. It does not continue the run. If the release fails, it prints the holder id. The hold then ends by itself after 2 minutes when no run is active. Use `uplink state` to see what the box does.
 
 ## Tests
 

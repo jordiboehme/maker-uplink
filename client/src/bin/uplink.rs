@@ -23,7 +23,7 @@ const HELP: &str = "uplink - talk to a Maker Uplink box
 Commands:
   uplink list                           Look for boxes on the network.
   uplink pair <addr>                    Pair with a box. Prints the key as JSON.
-                                        Save it with: uplink pair <addr> > key.json
+                                        Save it with: umask 077; uplink pair <addr> > key.json
   uplink state <addr> --key <file>      Show what the box is doing.
   uplink send <addr> --key <file> <run> Send a run file and follow it.
   uplink stop <addr> --key <file>       Stop the run on the box.
@@ -193,6 +193,9 @@ fn list() -> Result<(), String> {
 
 fn pair_cmd(addr: &SocketAddr) -> Result<(), String> {
     eprintln!("Hold the button on the box for 5 seconds to open pairing. Then press it once.");
+    eprintln!(
+        "The key goes to stdout and is a secret. Save it with: umask 077; uplink pair <addr> > key.json"
+    );
     let key = pair(*addr, APP_NAME, Duration::from_secs(120)).map_err(fail)?;
     let json = serde_json::to_string_pretty(&key).map_err(|e| e.to_string())?;
     println!("{json}");
@@ -301,16 +304,29 @@ fn send_cmd(addr: &SocketAddr, key: &PairedKey, file: &str) -> Result<(), String
     )
     .map_err(fail)?;
     let result = send_held(&conn, &mut sender);
-    // Let go of the box in every case. A failed release adds nothing to say.
-    let _ = conn.request(
-        Request::Release {
-            job_id: run_id,
-            holder_id,
-        },
-        T,
-    );
-    conn.close();
-    let end = result?;
+    let release = Request::Release {
+        job_id: run_id.clone(),
+        holder_id: holder_id.clone(),
+    };
+    let end = match result {
+        Ok(end) => {
+            // A failed release adds nothing to say: the hold ends by itself.
+            let _ = conn.request(release, T);
+            conn.close();
+            end
+        }
+        Err(ClientError::Disconnected) => {
+            conn.close();
+            return Err(lost_connection(
+                addr, key, &run_id, &spec.name, &holder_id, release,
+            ));
+        }
+        Err(e) => {
+            let _ = conn.request(release, T);
+            conn.close();
+            return Err(e.to_string());
+        }
+    };
     match end.state {
         State::Done => {
             println!("The run is done.");
@@ -324,10 +340,10 @@ fn send_cmd(addr: &SocketAddr, key: &PairedKey, file: &str) -> Result<(), String
     }
 }
 
-fn send_held(conn: &Connection, sender: &mut RunSender) -> Result<StateMsg, String> {
-    sender.load(conn).map_err(fail)?;
+fn send_held(conn: &Connection, sender: &mut RunSender) -> Result<StateMsg, ClientError> {
+    sender.load(conn)?;
     println!("The run is loaded.");
-    sender.start(conn).map_err(fail)?;
+    sender.start(conn)?;
     println!("The run is started.");
     let mut last: Option<(State, u64)> = None;
     let mut last_chunk = 0;
@@ -348,17 +364,51 @@ fn send_held(conn: &Connection, sender: &mut RunSender) -> Result<StateMsg, Stri
                 println!("{}", describe(&s));
             }
         }
-        Progress::Event(e) => println!("The box sent an event: {e:?}"),
+        Progress::Event(e) => match e.source.as_str() {
+            "button" => println!("The button on the box was pressed."),
+            "home_assistant" => println!("Home Assistant sent an action to the box."),
+            _ => println!("The box sent an event."),
+        },
     };
-    let end = sender
-        .pump(conn, &mut on)
-        .map_err(|e| match e {
-            ClientError::Disconnected => {
-                "The connection to the box was lost. The run may still be on the box. Check with \"uplink state\".".to_string()
-            }
-            other => other.to_string(),
-        })?;
+    let end = sender.pump(conn, &mut on)?;
     Ok(end)
+}
+
+/// The connection dropped. Open one new connection, hold again with the same
+/// holder id and release, so the box is free for the next app.
+fn lost_connection(
+    addr: &SocketAddr,
+    key: &PairedKey,
+    run_id: &str,
+    name: &str,
+    holder_id: &str,
+    release: Request,
+) -> String {
+    println!("The connection to the box was lost. I try once to release the box.");
+    let released = Connection::open(*addr, &Credentials::Key(key.clone()), T)
+        .map_err(|e| e.to_string())
+        .and_then(|(c, _)| {
+            let r = c
+                .request(
+                    Request::Hold {
+                        job_id: run_id.into(),
+                        job_name: name.into(),
+                        holder_id: holder_id.into(),
+                        holder_name: APP_NAME.into(),
+                    },
+                    T,
+                )
+                .and_then(|_| c.request(release, T))
+                .map_err(|e| e.to_string());
+            c.close();
+            r
+        });
+    match released {
+        Ok(_) => "The connection to the box was lost. I released the box. The run may still be on the box. Check with \"uplink state\".".into(),
+        Err(why) => format!(
+            "The connection to the box was lost and I could not release the box: {why} The hold ends by itself after 2 minutes when no run is active. The holder id was {holder_id}."
+        ),
+    }
 }
 
 fn fake_cmd(rest: &[String]) -> Result<(), String> {

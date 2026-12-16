@@ -109,6 +109,9 @@ pub(crate) struct Machine {
     chunk_max_bytes: usize,
     pairing_window: Duration,
     load_timeout: Duration,
+    hold_expiry: Duration,
+    /// Since when no connection holds the hold.
+    orphaned_since: Option<Instant>,
     driver: &'static str,
 
     keys: Vec<BoxKey>,
@@ -204,6 +207,8 @@ impl Machine {
             chunk_max_bytes: cfg.chunk_max_bytes,
             pairing_window: cfg.pairing_window,
             load_timeout: cfg.load_timeout,
+            hold_expiry: cfg.hold_expiry,
+            orphaned_since: None,
             driver: cfg.driver,
             keys: cfg
                 .keys
@@ -1113,6 +1118,8 @@ impl Machine {
             self.set_state(State::Done, &mut out);
         }
 
+        self.expire_hold(now);
+
         if self.state == State::Running {
             self.budget = if self.speed == u64::MAX {
                 u128::MAX
@@ -1128,6 +1135,33 @@ impl Machine {
         }
         self.emit(&mut out);
         out
+    }
+
+    /// A hold ends by itself when no connection has held it for `hold_expiry`
+    /// and no run is active. The state push comes from `emit`.
+    fn expire_hold(&mut self, now: Instant) {
+        let Some(h) = &self.holder else {
+            self.orphaned_since = None;
+            return;
+        };
+        let connected = self
+            .conns
+            .values()
+            .any(|c| c.holder_id.as_deref() == Some(h.holder_id.as_str()));
+        let active = matches!(
+            self.state,
+            State::Loaded | State::Running | State::Stalled | State::Paused | State::Sent
+        );
+        if connected || active {
+            self.orphaned_since = None;
+            return;
+        }
+        let since = *self.orphaned_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= self.hold_expiry {
+            self.holder = None;
+            self.waiting = None;
+            self.orphaned_since = None;
+        }
     }
 
     /// Give whole commands to the plotter while the budget lasts. Every point

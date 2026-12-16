@@ -1312,3 +1312,70 @@ fn stop_on_loaded_goes_to_idle() {
     );
     assert!(fb.received().is_empty());
 }
+
+fn expiring_config() -> FakeBoxConfig {
+    FakeBoxConfig {
+        hold_expiry: Duration::from_millis(300),
+        ..config()
+    }
+}
+
+fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < end {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f()
+}
+
+#[test]
+fn orphaned_hold_expires_when_no_run_is_active() {
+    let fb = FakeBox::start(expiring_config()).unwrap();
+    let watcher = open_other(&fb);
+    let conn = open(&fb);
+    hold(&conn, "gone", "Gone app").unwrap();
+    assert!(fb.state().holder.is_some());
+    // An open connection keeps its hold.
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(fb.state().holder.is_some());
+    conn.close();
+    assert!(wait_until(T, || fb.state().holder.is_none()));
+    // The watcher saw the push with holder null, and a new app may hold.
+    let mut saw_null = false;
+    while let Ok(msg) = watcher.pushes().recv_timeout(Duration::from_secs(2)) {
+        if let BoxMsg::State(s) = msg {
+            saw_null = s.holder.is_none();
+            if saw_null {
+                break;
+            }
+        }
+    }
+    assert!(saw_null, "no state push with holder null");
+    let other = open_other(&fb);
+    hold(&other, "next", "Next app").unwrap();
+    fb.stop();
+}
+
+#[test]
+fn orphaned_hold_stays_while_a_run_is_active() {
+    let fb = FakeBox::start(expiring_config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    load(&conn, "r1", &p);
+    assert_eq!(fb.state().state, State::Loaded);
+    conn.close();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(fb.state().state, State::Loaded);
+    assert!(fb.state().holder.is_some());
+    // Another app is still refused.
+    let other = open_other(&fb);
+    assert_eq!(
+        code(hold(&other, "next", "Next app").unwrap_err()),
+        ErrorCode::Busy
+    );
+    fb.stop();
+}

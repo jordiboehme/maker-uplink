@@ -90,3 +90,40 @@ fn cli_pair_and_send_against_fake_box() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_send_releases_the_box_after_a_lost_connection() {
+    let fb = FakeBox::start(FakeBoxConfig {
+        driver: "silhouette-gpgl",
+        chunk_max_bytes: 4096,
+        ..FakeBoxConfig::default()
+    })
+    .unwrap();
+    let addr = fb.addr().to_string();
+    let dir = std::env::temp_dir().join(format!("uplink-cli-lost-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    fb.open_pairing();
+    let out = std::thread::scope(|s| {
+        let h = s.spawn(|| uplink(&["pair", &addr]));
+        assert!(fb.wait_pair_pending(T));
+        fb.press();
+        h.join().unwrap()
+    });
+    let key_file = dir.join("key.json");
+    std::fs::write(&key_file, &out.stdout).unwrap();
+    let file = dir.join("run.gpgl");
+    std::fs::write(&file, run_file(520)).unwrap();
+    fb.drop_after_data_frames(0);
+    let out = uplink(&[
+        "send",
+        &addr,
+        "--key",
+        key_file.to_str().unwrap(),
+        file.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("lost"), "{said}");
+    assert!(fb.state().holder.is_none(), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
