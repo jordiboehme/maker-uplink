@@ -40,6 +40,8 @@ pub enum ChunkError {
         "the command at byte {offset} is {len} bytes long and does not fit in a chunk or in a slot of the box"
     )]
     CommandTooLarge { offset: usize, len: usize },
+    #[error("the run ends inside the command that starts at byte {offset}, so it cannot be sent")]
+    UnterminatedCommand { offset: usize },
     #[error("unknown framing rule \"{0}\"")]
     UnknownFraming(String),
 }
@@ -63,25 +65,28 @@ pub struct PreparedRun {
 
 /// Split a run into commands. Ranges are byte offsets, end exclusive.
 ///
-/// Bytes at the end without an ETX are one final command.
-pub fn split_commands(framing: Framing, run: &[u8]) -> Vec<Range<usize>> {
+/// A run that ends inside a command (no ETX, or a lone trailing ESC) is an error.
+pub fn split_commands(framing: Framing, run: &[u8]) -> Result<Vec<Range<usize>>, ChunkError> {
     match framing {
         Framing::Gpgl => {
             let mut out = Vec::new();
             let mut start = 0;
             while start < run.len() {
                 let end = if run[start] == ESC {
-                    (start + 2).min(run.len())
+                    start + 2
                 } else {
                     run[start..]
                         .iter()
                         .position(|&b| b == ETX)
-                        .map_or(run.len(), |p| start + p + 1)
+                        .map_or(run.len() + 1, |p| start + p + 1)
                 };
+                if end > run.len() {
+                    return Err(ChunkError::UnterminatedCommand { offset: start });
+                }
                 out.push(start..end);
                 start = end;
             }
-            out
+            Ok(out)
         }
     }
 }
@@ -150,7 +155,7 @@ pub fn prepare_run(
     if run.is_empty() {
         return Err(ChunkError::Empty);
     }
-    let cmds = split_commands(framing, run);
+    let cmds = split_commands(framing, run)?;
     if let Some(c) = cmds.iter().find(|c| c.len() > chunk_max_bytes) {
         return Err(ChunkError::CommandTooLarge {
             offset: c.start,

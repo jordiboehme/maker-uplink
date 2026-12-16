@@ -109,25 +109,32 @@ fn single_command_run() {
 #[test]
 fn esc_command_is_two_bytes() {
     assert_eq!(
-        split_commands(Framing::Gpgl, &[0x1b, 0x04, b'H', 0x03]),
+        split_commands(Framing::Gpgl, &[0x1b, 0x04, b'H', 0x03]).unwrap(),
         vec![0..2, 2..4]
     );
     // ESC followed by ETX: the ETX is the second byte, not the end of a command.
     assert_eq!(
-        split_commands(Framing::Gpgl, &[0x1b, 0x03, b'H', 0x03]),
+        split_commands(Framing::Gpgl, &[0x1b, 0x03, b'H', 0x03]).unwrap(),
         vec![0..2, 2..4]
     );
 }
 
 #[test]
-fn trailing_bytes_without_etx_are_one_final_command() {
+fn unterminated_tail_is_an_error() {
+    let err = split_commands(Framing::Gpgl, b"H\x03M1,1").unwrap_err();
+    assert_eq!(err, ChunkError::UnterminatedCommand { offset: 2 });
+    assert!(!err.to_string().contains('\u{2014}'));
+    let err = prepare_run(b"H\x03M1,1", Framing::Gpgl, 100, BIG).unwrap_err();
+    assert_eq!(err, ChunkError::UnterminatedCommand { offset: 2 });
+}
+
+#[test]
+fn lone_trailing_esc_is_an_error() {
+    let err = split_commands(Framing::Gpgl, &[b'H', 0x03, 0x1b]).unwrap_err();
+    assert_eq!(err, ChunkError::UnterminatedCommand { offset: 2 });
     assert_eq!(
-        split_commands(Framing::Gpgl, b"H\x03M1,1"),
-        vec![0..2, 2..6]
-    );
-    assert_eq!(
-        split_commands(Framing::Gpgl, &[b'H', 0x03, 0x1b]),
-        vec![0..2, 2..3]
+        prepare_run(&[0x1b], Framing::Gpgl, 100, BIG).unwrap_err(),
+        ChunkError::UnterminatedCommand { offset: 0 }
     );
 }
 

@@ -185,7 +185,7 @@ Also:
 
 A run is sent in chunks, so a run can be bigger than the memory of the box. The box keeps two chunks (two slots).
 
-Commands are split by the framing rule `gpgl`: `ESC` (0x1b) plus one byte is a command. Otherwise a command is the bytes up to and including ETX (0x03). Bytes at the end of a run without an ETX are one final command.
+Commands are split by the framing rule `gpgl`: `ESC` (0x1b) plus one byte is a command. Otherwise a command is the bytes up to and including ETX (0x03). A run that ends inside a command cannot be sent.
 
 How to cut a run:
 
