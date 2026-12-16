@@ -89,6 +89,36 @@ jobs:
       - run: cargo test --all-features
       - run: cargo deny check licenses bans sources
 
+  # The protocol core in components/maker_uplink/uplink_* (plain C++, built on the host).
+  core:
+    name: core
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the tree
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get install -y ninja-build
+      # The dependencies CMake downloads. The hashes in deps.cmake still guard them.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/core/_deps
+            build/core-release/_deps
+          key: core-deps-${{ hashFiles('core/cmake/deps.cmake') }}
+      - name: Debug build with sanitizers
+        run: |
+          cmake -S core -B build/core -G Ninja -DCMAKE_BUILD_TYPE=Debug -DUPLINK_SANITIZE=ON
+          cmake --build build/core
+          ctest --test-dir build/core --output-on-failure
+      - name: Release build without sanitizers
+        run: |
+          cmake -S core -B build/core-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/core-release
+          ctest --test-dir build/core-release --output-on-failure
+
   workflows:
     name: workflows
     timeout-minutes: 10
