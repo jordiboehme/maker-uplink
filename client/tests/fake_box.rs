@@ -912,6 +912,56 @@ fn wipe_closes_keyed_connections() {
 }
 
 #[test]
+fn wipe_drops_waiting_pair_and_closes_window() {
+    // A pair sent before the wipe must not get a key after it.
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    fb.open_pairing();
+    let (conn, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    let (ek, _) = kem::keygen([5; 64]);
+    conn.request(
+        Request::Pair {
+            app_name: "Test app".into(),
+            kem: kem::KEM_NAME.into(),
+            ek,
+        },
+        T,
+    )
+    .unwrap();
+    assert!(fb.wait_pair_pending(T));
+    fb.wipe_keys();
+    assert!(!fb.wait_pair_pending(Duration::from_millis(50)));
+    let mut failed = None;
+    while let Ok(msg) = conn.pushes().recv_timeout(T) {
+        if let BoxMsg::PairFailed { reason } = msg {
+            failed = Some(reason);
+            break;
+        }
+    }
+    assert_eq!(failed, Some(PairFailReason::Closed));
+    fb.press();
+    conn.request(Request::State, T).unwrap();
+    assert!(fb.keys().is_empty());
+    assert_eq!(
+        Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap_err(),
+        ClientError::Refused(IntroStatus::PairingClosed)
+    );
+}
+
+#[test]
+fn unpair_closes_every_connection_with_that_key() {
+    let fb = FakeBox::start(config()).unwrap();
+    let first = open(&fb);
+    let second = open(&fb);
+    let other = open_other(&fb);
+    first.request(Request::Unpair, T).unwrap();
+    assert_eq!(
+        second.request(Request::State, T).unwrap_err(),
+        ClientError::Disconnected
+    );
+    other.request(Request::State, T).unwrap();
+}
+
+#[test]
 fn reconnect_without_hold_gets_want() {
     let fb = FakeBox::start(config()).unwrap();
     let conn = open(&fb);

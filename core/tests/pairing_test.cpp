@@ -387,6 +387,38 @@ TEST_CASE("wipe_closes_keyed_connections") {
   CHECK(box.core().snapshot().connections == 1);
 }
 
+TEST_CASE("wipe_drops_waiting_pair_and_closes_window") {
+  // A pair sent before the wipe must not get a key after it.
+  TestBox box({});
+  auto app = waiting_pair(box, keygen(1));
+  box.core().on_press(Press::Wipe, box.now());
+  const std::vector<JsonDocument> pushes = app->pushes();
+  REQUIRE(types(pushes) == std::vector<std::string>{"pair_failed"});
+  CHECK(pushes[0]["reason"] == "closed");
+  CHECK(!box.core().snapshot().pairing_open);
+  CHECK(!app->closed());
+  box.core().on_press(Press::Short, box.now());
+  CHECK(app->pushes().empty());
+  CHECK(box.store.data.keys.empty());
+  CHECK(box.store.saves == 0);
+  auto late = TestApp::pairing(box);
+  CHECK(late->intro_status() == 3);
+}
+
+TEST_CASE("unpair_closes_every_connection_with_that_key") {
+  TestBox box;
+  TestApp a1(box, test_key(1));
+  TestApp a2(box, test_key(1));
+  TestApp b(box, test_key(2));
+  CHECK(a1.request(R"({"type":"unpair"})")["type"] == "ok");
+  CHECK(a1.closed());
+  CHECK(a2.closed());
+  CHECK(!a2.garbled());
+  CHECK(!b.closed());
+  CHECK(b.request(R"({"type":"state"})")["type"] == "ok");
+  CHECK(box.core().snapshot().connections == 1);
+}
+
 TEST_CASE("unpair_deletes_this_key_and_closes") {
   TestBox box;
   TestApp a(box, test_key(1));

@@ -305,6 +305,7 @@ void Core::on_pair(Session &s, const ParsedRequest &p, uint64_t now_ms) {
 }
 
 void Core::on_unpair(Session &s, const ParsedRequest &p, uint64_t now_ms) {
+  const std::array<uint8_t, 16> key_id = s.key_id;
   auto it = std::find_if(persisted_.keys.begin(), persisted_.keys.end(),
                          [&](const StoredKey &k) { return k.key_id == s.key_id; });
   if (it != persisted_.keys.end()) {
@@ -312,9 +313,14 @@ void Core::on_unpair(Session &s, const ParsedRequest &p, uint64_t now_ms) {
     persisted_.keys.erase(it);
     save();
   }
-  // The answer is queued before the close, so it still goes out.
+  // The answer is queued before the close, so it still goes out. Every other
+  // connection with this key closes too: no session with a removed key goes
+  // on.
   answer_ok(s, *p.req);
-  close(s, now_ms);
+  for (const auto &other : sessions_) {
+    if (other->admitted() && !other->pairing && other->key_id == key_id) other->close();
+  }
+  refresh_presence(now_ms);
 }
 
 void Core::on_upload(Session &s, const ParsedRequest &p, uint64_t now_ms) {
@@ -443,6 +449,13 @@ void Core::wipe_keys(uint64_t now_ms) {
     if (s->admitted() && !s->pairing) s->close();
   }
   refresh_presence(now_ms);
+  // A pair sent before the wipe gets no key after it.
+  pairing_.close_window();
+  if (pairing_.pending) {
+    Session *p = find(pairing_.pending->conn);
+    pairing_.pending.reset();
+    if (p != nullptr) p->push(encode_pair_failed("closed"));
+  }
   if (persisted_.keys.empty()) return;
   for (StoredKey &k : persisted_.keys) sodium_memzero(k.key.data(), k.key.size());
   persisted_.keys.clear();

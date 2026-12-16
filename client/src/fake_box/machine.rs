@@ -363,14 +363,25 @@ impl Machine {
     }
 
     /// The 15 s press: forget every key and close every keyed connection, so
-    /// no session with a removed key goes on. Pairing connections stay.
+    /// no session with a removed key goes on. Pairing connections stay. The
+    /// pairing window closes, and a pair that waits gets `pair_failed` with
+    /// `closed`.
     pub(crate) fn wipe_keys(&mut self) -> Vec<Out> {
         self.keys.clear();
-        self.conns
+        self.pairing_until = None;
+        let mut out: Vec<Out> = self
+            .conns
             .iter()
             .filter(|(_, c)| !c.pairing)
             .map(|(&id, _)| Out::Close(id))
-            .collect()
+            .collect();
+        if let Some(p) = self.pending_pair.take() {
+            out.push(Out::To(
+                p.conn,
+                json!({"type": "pair_failed", "reason": "closed"}),
+            ));
+        }
+        out
     }
 
     /// The long press: open the pairing window.
@@ -590,12 +601,24 @@ impl Machine {
             ),
             Some("pair") => error(req, "bad_request", "Pairing needs a pairing connection."),
             Some("unpair") => {
-                if let Some(id) = info.key_id {
-                    self.keys.retain(|k| k.key_id != id);
-                }
+                let key_id = info.key_id;
                 out.push(Out::To(conn, Value::Object(ok(req))));
                 out.push(Out::Close(conn));
                 self.conns.remove(&conn);
+                if let Some(id) = key_id {
+                    self.keys.retain(|k| k.key_id != id);
+                    // Every other connection with this key closes too.
+                    let same: Vec<ConnId> = self
+                        .conns
+                        .iter()
+                        .filter(|(_, c)| c.key_id == Some(id))
+                        .map(|(&c, _)| c)
+                        .collect();
+                    for c in same {
+                        out.push(Out::Close(c));
+                        self.conns.remove(&c);
+                    }
+                }
                 return out;
             }
             Some("hold") => self.hold(conn, req, msg, now),

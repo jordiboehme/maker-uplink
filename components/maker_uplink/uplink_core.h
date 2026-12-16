@@ -130,7 +130,8 @@ class Core final : private SessionHost {
   // True when a wait with a wait_id is past its dead time (the event went to
   // every connection that holds the box).
   bool button_event(uint64_t now_ms);
-  // Removes every key and closes every keyed connection.
+  // Removes every key, closes every keyed connection and the pairing window.
+  // A pair that waits gets pair_failed with closed.
   void wipe_keys(uint64_t now_ms);
   // Closes the window when it ran out. A pair that waited gets pair_failed
   // with timeout.
