@@ -119,6 +119,35 @@ jobs:
           cmake --build build/core-release
           ctest --test-dir build/core-release --output-on-failure
 
+  # The Rust client against the real core, in the host box.
+  client-core:
+    name: client-core
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # check out the tree
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get install -y ninja-build
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/core-release/_deps
+          key: core-deps-${{ hashFiles('core/cmake/deps.cmake') }}
+      - name: Release build of the host box
+        run: |
+          cmake -S core -B build/core-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/core-release --target uplink-box
+      # Installs the toolchain from client/rust-toolchain.toml.
+      - run: rustup show active-toolchain || rustup toolchain install
+        working-directory: client
+      - name: Client tests against the core
+        working-directory: client
+        env:
+          UPLINK_BOX_BIN: ${{ github.workspace }}/build/core-release/uplink-box
+        run: cargo test --all-features --test against_core
+
   workflows:
     name: workflows
     timeout-minutes: 10

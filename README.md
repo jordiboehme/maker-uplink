@@ -86,6 +86,7 @@ You find two files in `build/`: `factory` for a new board and `ota` for an updat
 | `firmware/` | What all boards have in common |
 | `components/maker_uplink/` | The ESPHome component |
 | `web/` | The installer page |
+| `core/` | The box's protocol core. It builds and runs on a computer, and CI tests the Rust client against it. |
 
 Do you want to support another board? Add a file in `boards/` and an entry in `boards/boards.json`. Every change gets a test build for all boards.
 

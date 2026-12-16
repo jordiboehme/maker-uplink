@@ -28,6 +28,11 @@ if(UPLINK_SANITIZE)
   target_link_options(uplink_core PUBLIC ${UPLINK_SAN_FLAGS})
 endif()
 
+# The host box: the core behind a TCP server, for tests on a computer.
+add_executable(uplink-box host/uplink_box.cpp)
+target_link_libraries(uplink-box PRIVATE uplink_core)
+target_compile_options(uplink-box PRIVATE -Wall -Wextra -Werror)
+
 enable_testing()
 
 add_executable(uplink_core_tests
