@@ -1,23 +1,23 @@
-mod support;
-
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use maker_uplink_client::chunks::Chunk;
+use maker_uplink_client::chunks::{Framing, prepare_run};
 use maker_uplink_client::conn::Timing;
+use maker_uplink_client::fake_box::{BOX_ID, FakeBox, FakeBoxConfig};
 use maker_uplink_client::kem;
 use maker_uplink_client::messages::{ErrorCode, Holder, Request};
 use maker_uplink_client::wire::{IntroStatus, MAX_DATA};
 use maker_uplink_client::{ClientError, Connection, Credentials, PairedKey, pair};
 use serde_json::{Map, Value, json};
-use support::{BOX_ID, Config, PAIRED_KEY_ID, Responder};
 
 const T: Duration = Duration::from_secs(20);
 const KEY_ID: [u8; 16] = [1; 16];
 const KEY: [u8; 32] = [9; 32];
+const OTHER_KEY_ID: [u8; 16] = [2; 16];
+const OTHER_KEY: [u8; 32] = [8; 32];
 
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -26,35 +26,57 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn keyed(key_id: [u8; 16], key: [u8; 32]) -> Credentials {
-    Credentials::Key(PairedKey {
+fn paired(key_id: [u8; 16], key: [u8; 32]) -> PairedKey {
+    PairedKey {
         box_id: BOX_ID.into(),
         key_id,
         key,
-    })
+    }
 }
 
-fn with_key() -> Responder {
-    Responder::start(Config {
-        keys: vec![(KEY_ID, KEY)],
-        ..Config::default()
+fn keyed(key_id: [u8; 16], key: [u8; 32]) -> Credentials {
+    Credentials::Key(paired(key_id, key))
+}
+
+fn with_key() -> FakeBox {
+    FakeBox::start(FakeBoxConfig {
+        keys: vec![paired(KEY_ID, KEY), paired(OTHER_KEY_ID, OTHER_KEY)],
+        ..FakeBoxConfig::default()
     })
+    .unwrap()
 }
 
 fn obj(v: Value) -> Map<String, Value> {
     v.as_object().unwrap().clone()
 }
 
+fn eventually(what: &str, f: impl Fn() -> bool) {
+    let deadline = Instant::now() + T;
+    while !f() {
+        assert!(Instant::now() < deadline, "{what}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Run `pair` in a thread and press the button once the box waits for it.
+fn pair_with_press(fb: &FakeBox, app_name: &str) -> Result<PairedKey, ClientError> {
+    thread::scope(|s| {
+        let addr = fb.addr();
+        let handle = s.spawn(move || pair(addr, app_name, T));
+        if fb.wait_pair_pending(T) {
+            fb.press();
+        }
+        handle.join().unwrap()
+    })
+}
+
 #[test]
 fn handshake_and_hello() {
-    let r = with_key();
-    let (conn, hello) = Connection::open(r.addr, &keyed(KEY_ID, KEY), T).unwrap();
+    let fb = with_key();
+    let (conn, hello) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
     assert_eq!(hello.box_info.id, BOX_ID);
     assert_eq!(hello.kems, vec![kem::KEM_NAME.to_string()]);
-    assert_eq!(
-        Some(conn.handshake_hash()),
-        r.seen.lock().unwrap().handshake_hash
-    );
+    assert_eq!(Some(conn.handshake_hash()), fb.last_handshake_hash());
     let answer = conn.request(Request::State, T).unwrap();
     assert_eq!(answer["state"]["state"], "idle");
     conn.close();
@@ -62,60 +84,55 @@ fn handshake_and_hello() {
 
 #[test]
 fn wrong_psk_fails_the_handshake() {
-    let r = with_key();
-    let err = Connection::open(r.addr, &keyed(KEY_ID, [8; 32]), T).unwrap_err();
+    let fb = with_key();
+    let err = Connection::open(fb.addr(), &keyed(KEY_ID, [8; 32]), T).unwrap_err();
     assert_eq!(err, ClientError::Handshake);
 }
 
 #[test]
 fn unknown_key_is_refused() {
-    let r = with_key();
-    let err = Connection::open(r.addr, &keyed([2; 16], KEY), T).unwrap_err();
+    let fb = with_key();
+    let err = Connection::open(fb.addr(), &keyed([3; 16], KEY), T).unwrap_err();
     assert_eq!(err, ClientError::Refused(IntroStatus::UnknownKey));
 }
 
 #[test]
 fn pairing_closed_is_refused() {
-    let r = Responder::start(Config {
-        pairing_closed: true,
-        ..Config::default()
-    });
-    let err = Connection::open(r.addr, &Credentials::Pairing, T).unwrap_err();
+    // The pairing window is closed until the long press.
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    let err = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap_err();
     assert_eq!(err, ClientError::Refused(IntroStatus::PairingClosed));
 }
 
 #[test]
 fn request_gets_its_answer() {
-    let r = with_key();
-    let (conn, _) = Connection::open(r.addr, &keyed(KEY_ID, KEY), T).unwrap();
-    // The responder holds the first answer back until it answered the second,
-    // so the answers come in the opposite order of the requests.
+    let fb = with_key();
+    let (conn, _) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
+    // The box holds the first answer back until it answered the second, so
+    // the answers come in the opposite order of the requests.
+    fb.hold_next_answer();
     thread::scope(|s| {
-        let first = s.spawn(|| {
-            conn.request_json(
-                obj(json!({"type": "echo", "value": "first", "hold": true})),
+        let first = s.spawn(|| conn.request(Request::State, T));
+        // Send the second only once the box holds the first.
+        assert!(fb.wait_answer_held(T), "the first request never arrived");
+        let second = conn
+            .request(
+                Request::Update {
+                    action: maker_uplink_client::messages::UpdateAction::Check,
+                },
                 T,
             )
-        });
-        // Send the second only once the responder holds the first.
-        let deadline = Instant::now() + T;
-        while !r.seen.lock().unwrap().echo_held {
-            assert!(Instant::now() < deadline, "the first request never arrived");
-            thread::sleep(Duration::from_millis(5));
-        }
-        let second = conn
-            .request_json(obj(json!({"type": "echo", "value": "second"})), T)
             .unwrap();
-        assert_eq!(second["value"], "second");
+        assert!(second.contains_key("available"), "{second:?}");
         let first = first.join().unwrap().unwrap();
-        assert_eq!(first["value"], "first");
+        assert_eq!(first["state"]["state"], "idle");
     });
 }
 
 #[test]
 fn box_error_is_returned() {
-    let r = with_key();
-    let (conn, _) = Connection::open(r.addr, &keyed(KEY_ID, KEY), T).unwrap();
+    let fb = with_key();
+    let (conn, _) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
     let err = conn
         .request(
             Request::Start {
@@ -134,8 +151,20 @@ fn box_error_is_returned() {
 
 #[test]
 fn busy_error_names_the_holder() {
-    let r = with_key();
-    let (conn, _) = Connection::open(r.addr, &keyed(KEY_ID, KEY), T).unwrap();
+    let fb = with_key();
+    let (other, _) = Connection::open(fb.addr(), &keyed(OTHER_KEY_ID, OTHER_KEY), T).unwrap();
+    other
+        .request(
+            Request::Hold {
+                job_id: "j9".into(),
+                job_name: "Stickers".into(),
+                holder_id: "h9".into(),
+                holder_name: "Laptop".into(),
+            },
+            T,
+        )
+        .unwrap();
+    let (conn, _) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
     let err = conn
         .request(
             Request::Hold {
@@ -147,38 +176,44 @@ fn busy_error_names_the_holder() {
             T,
         )
         .unwrap_err();
-    assert_eq!(
-        err,
+    match err {
         ClientError::Box {
             code: ErrorCode::Busy,
-            message: "Another app holds the box.".into(),
-            holder: Some(Holder {
-                job_id: "j9".into(),
-                job_name: "Stickers".into(),
-                holder_name: "Laptop".into(),
-            }),
+            message,
+            holder,
+        } => {
+            assert!(!message.is_empty());
+            assert_eq!(
+                holder,
+                Some(Holder {
+                    job_id: "j9".into(),
+                    job_name: "Stickers".into(),
+                    holder_name: "Laptop".into(),
+                })
+            );
         }
-    );
+        other => panic!("{other:?}"),
+    }
 }
 
-/// Short timings: the box closes after 1 s without a frame, the client gives
-/// up after 1 s without a frame from the box.
-fn idle_responder() -> Responder {
-    Responder::start(Config {
-        keys: vec![(KEY_ID, KEY)],
-        idle_close: Some(Duration::from_secs(1)),
-        ..Config::default()
+/// Short timings: the box closes after 1 s without a frame from the app.
+fn idle_box() -> FakeBox {
+    FakeBox::start(FakeBoxConfig {
+        keys: vec![paired(KEY_ID, KEY)],
+        idle_close: Duration::from_secs(1),
+        ..FakeBoxConfig::default()
     })
+    .unwrap()
 }
 
 #[test]
 fn idle_connection_stays_open() {
-    let r = idle_responder();
+    let fb = idle_box();
     let timing = Timing {
         keepalive: Duration::from_millis(100),
         read_timeout: Duration::from_secs(1),
     };
-    let (conn, _) = Connection::open_with(r.addr, &keyed(KEY_ID, KEY), T, timing).unwrap();
+    let (conn, _) = Connection::open_with(fb.addr(), &keyed(KEY_ID, KEY), T, timing).unwrap();
     // Three times the idle limit with no request from the test.
     thread::sleep(Duration::from_millis(3500));
     let answer = conn.request(Request::State, T).unwrap();
@@ -188,12 +223,12 @@ fn idle_connection_stays_open() {
 #[test]
 fn idle_connection_without_keepalive_dies() {
     // The check above is not empty: without pings the box closes.
-    let r = idle_responder();
+    let fb = idle_box();
     let timing = Timing {
         keepalive: Duration::from_secs(600),
         read_timeout: Duration::from_secs(600),
     };
-    let (conn, _) = Connection::open_with(r.addr, &keyed(KEY_ID, KEY), T, timing).unwrap();
+    let (conn, _) = Connection::open_with(fb.addr(), &keyed(KEY_ID, KEY), T, timing).unwrap();
     thread::sleep(Duration::from_millis(2500));
     assert_eq!(
         conn.request(Request::State, T).unwrap_err(),
@@ -210,13 +245,27 @@ fn default_timing_is_10_s_and_30_s() {
 
 #[test]
 fn disconnect_wakes_waiters() {
-    let r = with_key();
-    let (conn, _) = Connection::open(r.addr, &keyed(KEY_ID, KEY), T).unwrap();
+    let fb = with_key();
+    let (conn, _) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
     let begin = Instant::now();
     thread::scope(|s| {
-        let parked = s.spawn(|| conn.request_json(obj(json!({"type": "park"})), T));
-        thread::sleep(Duration::from_millis(100));
-        let hang = conn.request_json(obj(json!({"type": "hang"})), T);
+        // A chunk header without its data: the box waits for the data and
+        // does not answer.
+        let parked = s.spawn(|| {
+            conn.request_json(
+                obj(
+                    json!({"type": "chunk", "run_id": "r1", "index": 0, "size": 10,
+                           "packed_size": 10, "sha256": "00".repeat(32)}),
+                ),
+                T,
+            )
+        });
+        eventually("the chunk header never arrived", || {
+            fb.requests().iter().any(|r| r["type"] == "chunk")
+        });
+        // A JSON frame where the box waits for chunk data breaks the stream,
+        // so the box closes the connection.
+        let hang = conn.request(Request::State, T);
         assert_eq!(hang.unwrap_err(), ClientError::Disconnected);
         assert_eq!(
             parked.join().unwrap().unwrap_err(),
@@ -233,27 +282,74 @@ fn disconnect_wakes_waiters() {
 }
 
 #[test]
+fn box_drop_wakes_waiters() {
+    let fb = with_key();
+    let (conn, _) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
+    fb.drop_connections();
+    assert_eq!(
+        conn.request(Request::State, T).unwrap_err(),
+        ClientError::Disconnected
+    );
+    // The box is still there.
+    let (again, _) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
+    again.request(Request::State, T).unwrap();
+}
+
+#[test]
 fn send_chunk_sends_its_frames() {
-    let r = with_key();
-    let (conn, _) = Connection::open(r.addr, &keyed(KEY_ID, KEY), T).unwrap();
-    let packed: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
-    let chunk = Chunk {
-        index: 0,
-        raw: 0..100_000,
-        sha256: [7; 32],
-        packed: packed.clone(),
-    };
-    let duplicate = conn.send_chunk("r1", &chunk, T).unwrap();
+    let fb = with_key();
+    let (conn, _) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
+    // Bytes that do not pack: a xorshift stream without ESC and ETX, then ETX.
+    let mut x = 0x2545_f491_u32;
+    let mut run: Vec<u8> = (0..100_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x % 251) as u8 + 4
+        })
+        .collect();
+    run.push(0x03);
+    let p = prepare_run(&run, Framing::Gpgl, 8 * 1024 * 1024, 2 * 1024 * 1024).unwrap();
+    assert_eq!(p.chunks.len(), 1);
+    let packed = p.chunks[0].packed.len();
+    assert!(packed > MAX_DATA, "{packed}");
+    conn.request(
+        Request::Hold {
+            job_id: "j1".into(),
+            job_name: "Cards".into(),
+            holder_id: "h1".into(),
+            holder_name: "Desktop".into(),
+        },
+        T,
+    )
+    .unwrap();
+    conn.request(
+        Request::Upload {
+            run_id: "r1".into(),
+            name: "Noise".into(),
+            kind: "stream".into(),
+            size: p.size,
+            sha256: p.sha256.iter().map(|b| format!("{b:02x}")).collect(),
+            chunks: 1,
+        },
+        T,
+    )
+    .unwrap();
+    let duplicate = conn.send_chunk("r1", &p.chunks[0], T).unwrap();
     assert!(!duplicate);
-    let seen = r.seen.lock().unwrap();
-    assert_eq!(seen.chunk_frames, vec![MAX_DATA, 70_000 - MAX_DATA]);
-    assert_eq!(seen.chunk_data, packed);
+    assert_eq!(fb.last_chunk_frames(), vec![MAX_DATA, packed - MAX_DATA]);
+    // The box checked the hash of the unpacked bytes, so they arrived whole.
+    assert_eq!(
+        fb.state().state,
+        maker_uplink_client::messages::State::Loaded
+    );
 }
 
 #[test]
 fn too_large_message_is_refused() {
-    let r = with_key();
-    let (conn, _) = Connection::open(r.addr, &keyed(KEY_ID, KEY), T).unwrap();
+    let fb = with_key();
+    let (conn, _) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
     let big = "x".repeat(70_000);
     let err = conn
         .request_json(obj(json!({"type": "echo", "value": big})), T)
@@ -261,25 +357,35 @@ fn too_large_message_is_refused() {
     assert!(matches!(err, ClientError::Protocol(_)), "{err:?}");
     // Nothing was sent, so the connection still works.
     conn.request(Request::State, T).unwrap();
+    assert!(fb.requests().iter().all(|r| r["type"] != "echo"));
 }
 
 #[test]
 fn pair_returns_the_key() {
-    let r = Responder::start(Config::default());
-    let key = pair(r.addr, "Test app", T).unwrap();
-    assert_eq!(Some(key.key), r.box_key());
-    assert_eq!(key.key_id, PAIRED_KEY_ID);
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    fb.open_pairing();
+    let key = pair_with_press(&fb, "Test app").unwrap();
+    let keys = fb.keys();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(key.key, keys[0].key);
+    assert_eq!(key.key_id, keys[0].key_id);
+    assert_ne!(key.key_id, [0; 16]);
     assert_eq!(key.box_id, BOX_ID);
-    let (conn, hello) = Connection::open(r.addr, &Credentials::Key(key), T).unwrap();
+    let (conn, hello) = Connection::open(fb.addr(), &Credentials::Key(key), T).unwrap();
     assert_eq!(hello.box_info.id, BOX_ID);
     conn.close();
 }
 
 #[test]
 fn pair_sends_kem_and_ek() {
-    let r = Responder::start(Config::default());
-    pair(r.addr, "Test app", T).unwrap();
-    let msg = r.seen.lock().unwrap().pair.clone().unwrap();
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    fb.open_pairing();
+    pair_with_press(&fb, "Test app").unwrap();
+    let msg = fb
+        .requests()
+        .into_iter()
+        .find(|r| r["type"] == "pair")
+        .unwrap();
     assert_eq!(msg["kem"], "ML-KEM-1024");
     assert_eq!(msg["app_name"], "Test app");
     let ek = STANDARD.decode(msg["ek"].as_str().unwrap()).unwrap();
@@ -316,12 +422,11 @@ fn wrong_ct_gives_another_key() {
     assert_ne!(other, ss);
 
     // So the keys of app and box differ and the keyed connect fails.
-    let r = Responder::start(Config {
-        corrupt_ct: true,
-        ..Config::default()
-    });
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    fb.open_pairing();
+    fb.corrupt_next_ct();
     assert_eq!(
-        pair(r.addr, "Test app", T).unwrap_err(),
+        pair_with_press(&fb, "Test app").unwrap_err(),
         ClientError::Handshake
     );
 }

@@ -1,0 +1,1235 @@
+//! The box's states and runs, without sockets.
+//!
+//! Every method takes the time and gives a list of [`Out`]s: messages to send
+//! and connections to close. The network layer delivers them in order while it
+//! still holds the lock, so every connection sees the box's messages in the
+//! order the box made them.
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::io::Read;
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use flate2::read::DeflateDecoder;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::chunks::{Framing, split_commands};
+use crate::kem::{self, KEM_NAME};
+use crate::messages::{
+    BoxInfo, DriverInfo, Hello, Holder, Limits, MachineInfo, State, StateMsg, Wait,
+};
+use crate::wire::{AppIntro, IntroStatus, PAIRING_PSK};
+
+use super::{BOX_ID, BoxKey, FakeBoxConfig};
+
+/// The id of one TCP connection, given by the network layer.
+pub(crate) type ConnId = u64;
+
+/// Most connections at once.
+pub(crate) const MAX_CONNECTIONS: usize = 4;
+/// Most paired keys.
+pub(crate) const MAX_KEYS: usize = 8;
+/// Chunk slots.
+const SLOTS: usize = 2;
+const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+/// What the network layer must do.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Out {
+    /// Send this JSON message to this connection.
+    To(ConnId, Value),
+    /// Close this connection (after the messages before it).
+    Close(ConnId),
+}
+
+/// Chunk data as the network layer read it.
+pub(crate) enum ChunkData {
+    /// The packed bytes of all data frames.
+    Bytes(Vec<u8>),
+    /// `packed_size` was above `slot_bytes`; the frames were not kept.
+    TooLarge,
+}
+
+struct ConnInfo {
+    pairing: bool,
+    key_id: Option<[u8; 16]>,
+    handshake_hash: Option<[u8; 32]>,
+    /// The `holder_id` this connection held with.
+    holder_id: Option<String>,
+}
+
+struct HolderRec {
+    job_id: String,
+    job_name: String,
+    holder_id: String,
+    holder_name: String,
+}
+
+struct PendingPair {
+    conn: ConnId,
+    app_name: String,
+    ek: Vec<u8>,
+}
+
+/// A chunk in a slot: its raw bytes and how far the plotter got.
+struct Slot {
+    raw: Vec<u8>,
+    cmds: Vec<Range<usize>>,
+    next_cmd: usize,
+}
+
+struct Run {
+    id: String,
+    name: String,
+    size: u64,
+    sha256: [u8; 32],
+    chunks_total: u32,
+    /// The next chunk index to receive.
+    next: u32,
+    received_bytes: u64,
+    hasher: Sha256,
+    slots: VecDeque<Slot>,
+    bytes_sent: u64,
+    /// Still loading or running. False once it ended or was dropped.
+    active: bool,
+    loaded_at: Option<Instant>,
+    /// The last chunk index the box asked for with `want`.
+    last_want: Option<u32>,
+}
+
+pub(crate) struct Machine {
+    slot_bytes: usize,
+    chunk_max_bytes: usize,
+    pairing_window: Duration,
+    load_timeout: Duration,
+    driver: &'static str,
+
+    keys: Vec<BoxKey>,
+    /// Run ids that were started. Each can be started once.
+    started: HashSet<String>,
+
+    plugged: bool,
+    /// The plotter was unplugged while the run was failed or stopped.
+    unplugged_after_end: bool,
+    state: State,
+    reason: Option<String>,
+    run: Option<Run>,
+    holder: Option<HolderRec>,
+    waiting: Option<Wait>,
+    pairing_until: Option<Instant>,
+    pending_pair: Option<PendingPair>,
+    conns: BTreeMap<ConnId, ConnInfo>,
+
+    speed: u64,
+    /// What the plotter may take before the next command, in byte
+    /// nanoseconds (bytes times 1e9), so slow speeds lose nothing per tick.
+    budget: u128,
+    last_tick: Instant,
+    last_pushed: Option<StateMsg>,
+
+    // Records for tests.
+    received: Vec<u8>,
+    duplicates: u32,
+    corrupt_next_ct: bool,
+    last_handshake_hash: Option<[u8; 32]>,
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    getrandom::fill(&mut out).expect("the system gives random numbers");
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 || !text.is_ascii() {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn ok(req: u64) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("type".into(), "ok".into());
+    m.insert("req".into(), req.into());
+    m
+}
+
+fn error(req: u64, code: &str, message: &str) -> Value {
+    json!({"type": "error", "req": req, "code": code, "message": message})
+}
+
+fn str_field<'a>(msg: &'a Value, name: &str) -> Option<&'a str> {
+    msg.get(name).and_then(Value::as_str)
+}
+
+/// Unpack raw deflate, at most `limit` bytes. `None` when it is not valid
+/// or longer.
+fn unpack_limited(packed: &[u8], limit: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    DeflateDecoder::new(packed)
+        .take(limit + 1)
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() as u64 <= limit).then_some(out)
+}
+
+impl Machine {
+    pub(crate) fn new(cfg: &FakeBoxConfig, now: Instant) -> Self {
+        let mut m = Self {
+            slot_bytes: cfg.slot_bytes,
+            chunk_max_bytes: cfg.chunk_max_bytes,
+            pairing_window: cfg.pairing_window,
+            load_timeout: cfg.load_timeout,
+            driver: cfg.driver,
+            keys: cfg
+                .keys
+                .iter()
+                .map(|k| BoxKey {
+                    key_id: k.key_id,
+                    key: k.key,
+                    app_name: String::new(),
+                })
+                .collect(),
+            started: HashSet::new(),
+            plugged: true,
+            unplugged_after_end: false,
+            state: State::Idle,
+            reason: None,
+            run: None,
+            holder: None,
+            waiting: None,
+            pairing_until: None,
+            pending_pair: None,
+            conns: BTreeMap::new(),
+            speed: u64::MAX,
+            budget: 0,
+            last_tick: now,
+            last_pushed: None,
+            received: Vec::new(),
+            duplicates: 0,
+            corrupt_next_ct: false,
+            last_handshake_hash: None,
+        };
+        // Every hello has the state; only changes are pushed.
+        m.last_pushed = Some(m.state_msg());
+        m
+    }
+
+    // ----- Views for the fake box's API -----
+
+    pub(crate) fn state_msg(&self) -> StateMsg {
+        let run = self.run.as_ref();
+        let loading = matches!(
+            self.state,
+            State::Idle | State::Loaded | State::Running | State::Stalled | State::Paused
+        );
+        StateMsg {
+            state: self.state,
+            run_id: run.map(|r| r.id.clone()),
+            run_name: run.map(|r| r.name.clone()),
+            bytes_total: run.map_or(0, |r| r.size),
+            bytes_sent: run.map_or(0, |r| r.bytes_sent),
+            chunks_total: run.map_or(0, |r| r.chunks_total),
+            chunk_next: run
+                .filter(|r| r.active && loading && r.next < r.chunks_total)
+                .map(|r| r.next),
+            reason: self.reason.clone(),
+            holder: self.holder.as_ref().map(|h| Holder {
+                job_id: h.job_id.clone(),
+                job_name: h.job_name.clone(),
+                holder_name: h.holder_name.clone(),
+            }),
+            waiting: self.waiting.clone(),
+        }
+    }
+
+    pub(crate) fn received(&self) -> &[u8] {
+        &self.received
+    }
+
+    pub(crate) fn duplicates(&self) -> u32 {
+        self.duplicates
+    }
+
+    pub(crate) fn keys(&self) -> &[BoxKey] {
+        &self.keys
+    }
+
+    pub(crate) fn pair_pending(&self) -> bool {
+        self.pending_pair.is_some()
+    }
+
+    pub(crate) fn last_handshake_hash(&self) -> Option<[u8; 32]> {
+        self.last_handshake_hash
+    }
+
+    pub(crate) fn conn_ids(&self) -> Vec<ConnId> {
+        self.conns.keys().copied().collect()
+    }
+
+    // ----- Controls of the fake box -----
+
+    pub(crate) fn set_speed(&mut self, bytes_per_sec: u64) {
+        self.speed = bytes_per_sec;
+    }
+
+    pub(crate) fn corrupt_next_ct(&mut self) {
+        self.corrupt_next_ct = true;
+    }
+
+    pub(crate) fn wipe_keys(&mut self) {
+        self.keys.clear();
+    }
+
+    /// The long press: open the pairing window.
+    pub(crate) fn open_pairing(&mut self, now: Instant) {
+        self.pairing_until = Some(now + self.pairing_window);
+    }
+
+    /// The short press.
+    pub(crate) fn press(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        if let Some(pending) = self.pending_pair.take() {
+            self.confirm_pairing(pending, &mut out);
+        } else if matches!(self.state, State::Running | State::Stalled) {
+            self.set_state(State::Paused, &mut out);
+        } else if let Some(wait_id) = self.waiting.as_ref().and_then(|w| w.wait_id.clone()) {
+            let event = json!({"type": "event", "source": "button", "action": "continue",
+                               "wait_id": wait_id});
+            self.to_holder(&event, &mut out);
+        }
+        self.emit(&mut out);
+        out
+    }
+
+    /// Power off and on: every connection drops, RAM is lost, flash stays.
+    pub(crate) fn power_cycle(&mut self) -> Vec<Out> {
+        let mut out: Vec<Out> = self.conns.keys().map(|&c| Out::Close(c)).collect();
+        self.conns.clear();
+        self.pending_pair = None;
+        self.pairing_until = None;
+        self.holder = None;
+        self.waiting = None;
+        match self.state {
+            State::Running | State::Stalled | State::Paused | State::Sent => {
+                self.fail("interrupted", &mut out);
+            }
+            State::Idle | State::Loaded if self.run.as_ref().is_some_and(|r| r.active) => {
+                self.drop_run();
+                self.state = State::Idle;
+                self.reason = Some("interrupted".into());
+            }
+            _ => {}
+        }
+        // Nobody is connected, so nothing is pushed; the next hello has it.
+        self.last_pushed = Some(self.state_msg());
+        out
+    }
+
+    pub(crate) fn plug_machine(&mut self, on: bool) -> Vec<Out> {
+        let mut out = Vec::new();
+        if on == self.plugged {
+            return out;
+        }
+        self.plugged = on;
+        if on {
+            match self.state {
+                State::NoMachine => self.set_state(State::Idle, &mut out),
+                // The protocol has no message yet for "the person reset the
+                // plotter", so the fake box takes the new plug as enough.
+                State::Failed | State::Stopped if self.unplugged_after_end => {
+                    self.unplugged_after_end = false;
+                    self.reason = None;
+                    self.set_state(State::Idle, &mut out);
+                }
+                _ => {}
+            }
+        } else {
+            match self.state {
+                State::Running | State::Stalled | State::Paused | State::Sent => {
+                    self.fail("unplugged", &mut out);
+                    self.unplugged_after_end = true;
+                }
+                State::Failed | State::Stopped => self.unplugged_after_end = true,
+                State::Idle | State::Loaded | State::Done => {
+                    if self.run.as_ref().is_some_and(|r| r.active) {
+                        self.drop_run();
+                    }
+                    self.set_state(State::NoMachine, &mut out);
+                }
+                _ => {}
+            }
+        }
+        self.emit(&mut out);
+        out
+    }
+
+    // ----- Connections -----
+
+    /// Check an app intro. Gives the PSK, or the status to refuse with.
+    pub(crate) fn admit(
+        &mut self,
+        conn: ConnId,
+        intro: &AppIntro,
+        now: Instant,
+    ) -> Result<Zeroizing<[u8; 32]>, IntroStatus> {
+        if !intro.versions.contains(&1) {
+            return Err(IntroStatus::NoCommonVersion);
+        }
+        if self.conns.len() >= MAX_CONNECTIONS {
+            return Err(IntroStatus::Busy);
+        }
+        let pairing = intro.key_id == [0; 16];
+        let psk = if pairing {
+            if !self.pairing_until.is_some_and(|t| now < t) {
+                return Err(IntroStatus::PairingClosed);
+            }
+            if self.conns.values().any(|c| c.pairing) {
+                return Err(IntroStatus::Busy);
+            }
+            PAIRING_PSK
+        } else {
+            match self.keys.iter().find(|k| k.key_id == intro.key_id) {
+                Some(k) => k.key,
+                None => return Err(IntroStatus::UnknownKey),
+            }
+        };
+        self.conns.insert(
+            conn,
+            ConnInfo {
+                pairing,
+                key_id: (!pairing).then_some(intro.key_id),
+                handshake_hash: None,
+                holder_id: None,
+            },
+        );
+        Ok(Zeroizing::new(psk))
+    }
+
+    /// The handshake is done: gives the `hello` for this connection.
+    pub(crate) fn connected(&mut self, conn: ConnId, handshake_hash: [u8; 32]) -> Value {
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.handshake_hash = Some(handshake_hash);
+        }
+        self.last_handshake_hash = Some(handshake_hash);
+        let hello = Hello {
+            protocol: 1,
+            box_info: BoxInfo {
+                id: BOX_ID.into(),
+                name: "Fake box".into(),
+                firmware: "0.0.0-fake".into(),
+                board: "fake".into(),
+            },
+            limits: Limits {
+                slots: SLOTS as u32,
+                slot_bytes: self.slot_bytes as u64,
+                chunk_max_bytes: self.chunk_max_bytes as u64,
+            },
+            kems: vec![KEM_NAME.into()],
+            driver: DriverInfo {
+                name: self.driver.into(),
+                framing: "gpgl".into(),
+            },
+            machine: MachineInfo {
+                connected: self.plugged,
+                vendor: None,
+                product: None,
+                name: self.plugged.then(|| "Test plotter".into()),
+            },
+            state: self.state_msg(),
+        };
+        serde_json::to_value(hello).expect("hello serializes")
+    }
+
+    /// A connection ended. Safe to call twice.
+    pub(crate) fn closed(&mut self, conn: ConnId) {
+        self.conns.remove(&conn);
+        if self.pending_pair.as_ref().is_some_and(|p| p.conn == conn) {
+            self.pending_pair = None;
+        }
+    }
+
+    // ----- Requests -----
+
+    /// Handle one request. `data` is set for `chunk`.
+    pub(crate) fn handle(
+        &mut self,
+        conn: ConnId,
+        msg: &Value,
+        data: Option<ChunkData>,
+        now: Instant,
+    ) -> Vec<Out> {
+        let mut out = Vec::new();
+        let req = msg.get("req").and_then(Value::as_u64).unwrap_or(0);
+        let Some(info) = self.conns.get(&conn) else {
+            return out;
+        };
+        let pairing = info.pairing;
+        let answer = match str_field(msg, "type") {
+            None => error(req, "bad_request", "The message has no type."),
+            Some("state") => {
+                let mut m = ok(req);
+                m.insert(
+                    "state".into(),
+                    serde_json::to_value(self.state_msg()).expect("serializes"),
+                );
+                Value::Object(m)
+            }
+            Some("pair") if pairing => self.pair(conn, req, msg, now, &mut out),
+            Some(
+                "pair" | "unpair" | "hold" | "release" | "upload" | "chunk" | "start" | "pause"
+                | "resume" | "stop" | "waiting" | "update",
+            ) if pairing => error(
+                req,
+                "bad_request",
+                "This is a pairing connection. It can only pair and ask for the state.",
+            ),
+            Some("pair") => error(req, "bad_request", "Pairing needs a pairing connection."),
+            Some("unpair") => {
+                if let Some(id) = info.key_id {
+                    self.keys.retain(|k| k.key_id != id);
+                }
+                out.push(Out::To(conn, Value::Object(ok(req))));
+                out.push(Out::Close(conn));
+                self.conns.remove(&conn);
+                return out;
+            }
+            Some("hold") => self.hold(conn, req, msg),
+            Some("release") => self.release(req, msg),
+            Some("upload") => self.upload(conn, req, msg),
+            Some("chunk") => self.chunk(req, msg, data, now, &mut out),
+            Some("start") => self.start(conn, req, msg, &mut out),
+            Some("pause") => self.pause(req, msg, &mut out),
+            Some("resume") => self.resume(conn, req, msg, &mut out),
+            Some("stop") => self.stop(req, msg, &mut out),
+            Some("waiting") => self.set_waiting(conn, req, msg),
+            Some("update") => self.update(req, msg),
+            Some(_) => error(
+                req,
+                "unknown_type",
+                "The box does not know this message type.",
+            ),
+        };
+        // The answer goes before the pushes it caused.
+        out.insert(0, Out::To(conn, answer));
+        self.emit(&mut out);
+        out
+    }
+
+    fn pair(
+        &mut self,
+        conn: ConnId,
+        req: u64,
+        msg: &Value,
+        now: Instant,
+        out: &mut Vec<Out>,
+    ) -> Value {
+        if str_field(msg, "kem") != Some(KEM_NAME) {
+            return error(
+                req,
+                "kem",
+                "The box pairs only with ML-KEM-1024. Update the app.",
+            );
+        }
+        let ek = str_field(msg, "ek").and_then(|s| STANDARD.decode(s).ok());
+        let Some(ek) = ek.filter(|ek| kem::encapsulate(ek, [0; 32]).is_ok()) else {
+            return error(req, "kem", "The ML-KEM-1024 key is not valid.");
+        };
+        let Some(app_name) = str_field(msg, "app_name") else {
+            return error(req, "bad_request", "The app name is missing.");
+        };
+        if self.pending_pair.is_some() {
+            return error(req, "state", "A pairing already waits for the button.");
+        }
+        if self.keys.len() >= MAX_KEYS {
+            out.push(Out::To(
+                conn,
+                json!({"type": "pair_failed", "reason": "full"}),
+            ));
+        } else if !self.pairing_until.is_some_and(|t| now < t) {
+            out.push(Out::To(
+                conn,
+                json!({"type": "pair_failed", "reason": "closed"}),
+            ));
+        } else {
+            self.pending_pair = Some(PendingPair {
+                conn,
+                app_name: app_name.to_string(),
+                ek,
+            });
+            out.push(Out::To(conn, json!({"type": "pair_wait"})));
+        }
+        Value::Object(ok(req))
+    }
+
+    fn confirm_pairing(&mut self, pending: PendingPair, out: &mut Vec<Out>) {
+        let conn = pending.conn;
+        let Some(h) = self.conns.get(&conn).and_then(|c| c.handshake_hash) else {
+            return;
+        };
+        if self.keys.len() >= MAX_KEYS {
+            out.push(Out::To(
+                conn,
+                json!({"type": "pair_failed", "reason": "full"}),
+            ));
+            return;
+        }
+        let seed = Zeroizing::new(random::<32>());
+        let Ok((mut ct, ss)) = kem::encapsulate(&pending.ek, *seed) else {
+            // The key was checked with the request.
+            return;
+        };
+        let ss = Zeroizing::new(ss);
+        let box_random = random::<32>();
+        let mut key_id = random::<16>();
+        while key_id == [0; 16] || self.keys.iter().any(|k| k.key_id == key_id) {
+            key_id = random::<16>();
+        }
+        let key = kem::derive_key(&h, &ss, &box_random, &pending.ek, &ct);
+        // Stored before `paired` goes out: the app connects with it at once.
+        self.keys.push(BoxKey {
+            key_id,
+            key,
+            app_name: pending.app_name,
+        });
+        self.pairing_until = None;
+        if std::mem::take(&mut self.corrupt_next_ct) {
+            ct[0] ^= 0x01;
+        }
+        out.push(Out::To(
+            conn,
+            json!({"type": "paired", "key_id": hex(&key_id),
+                   "box_random": STANDARD.encode(box_random), "ct": STANDARD.encode(&ct)}),
+        ));
+    }
+
+    fn is_holder(&self, conn: ConnId) -> bool {
+        match (&self.holder, self.conns.get(&conn)) {
+            (Some(h), Some(c)) => c.holder_id.as_deref() == Some(h.holder_id.as_str()),
+            _ => false,
+        }
+    }
+
+    fn busy(&self, req: u64) -> Value {
+        let h = self.holder.as_ref().expect("busy needs a holder");
+        json!({"type": "error", "req": req, "code": "busy",
+               "message": format!("{} holds the box for the job {}.", h.holder_name, h.job_name),
+               "holder": {"job_id": h.job_id, "job_name": h.job_name, "holder_name": h.holder_name}})
+    }
+
+    fn hold(&mut self, conn: ConnId, req: u64, msg: &Value) -> Value {
+        let fields = ["job_id", "job_name", "holder_id", "holder_name"].map(|f| str_field(msg, f));
+        let [
+            Some(job_id),
+            Some(job_name),
+            Some(holder_id),
+            Some(holder_name),
+        ] = fields
+        else {
+            return error(
+                req,
+                "bad_request",
+                "Hold needs job_id, job_name, holder_id and holder_name.",
+            );
+        };
+        if self
+            .holder
+            .as_ref()
+            .is_some_and(|h| h.holder_id != holder_id)
+        {
+            return self.busy(req);
+        }
+        self.holder = Some(HolderRec {
+            job_id: job_id.into(),
+            job_name: job_name.into(),
+            holder_id: holder_id.into(),
+            holder_name: holder_name.into(),
+        });
+        if let Some(c) = self.conns.get_mut(&conn) {
+            c.holder_id = Some(holder_id.into());
+        }
+        Value::Object(ok(req))
+    }
+
+    fn release(&mut self, req: u64, msg: &Value) -> Value {
+        let Some(holder_id) = str_field(msg, "holder_id") else {
+            return error(req, "bad_request", "Release needs holder_id.");
+        };
+        match &self.holder {
+            Some(h) if h.holder_id != holder_id => {
+                error(req, "not_holder", "Another app holds the box.")
+            }
+            _ => {
+                self.holder = None;
+                self.waiting = None;
+                Value::Object(ok(req))
+            }
+        }
+    }
+
+    /// The holder check for upload: `None` when `conn` holds the box.
+    fn need_holder(&self, conn: ConnId, req: u64) -> Option<Value> {
+        if self.is_holder(conn) {
+            None
+        } else if self.holder.is_some() {
+            Some(self.busy(req))
+        } else {
+            Some(error(req, "not_holder", "Hold the box first."))
+        }
+    }
+
+    fn upload(&mut self, conn: ConnId, req: u64, msg: &Value) -> Value {
+        if let Some(e) = self.need_holder(conn, req) {
+            return e;
+        }
+        let (Some(run_id), Some(name), Some(kind)) = (
+            str_field(msg, "run_id"),
+            str_field(msg, "name"),
+            str_field(msg, "kind"),
+        ) else {
+            return error(req, "bad_request", "Upload needs run_id, name and kind.");
+        };
+        if kind != "stream" {
+            return error(req, "kind", "This box only takes runs of the kind stream.");
+        }
+        let size = msg.get("size").and_then(Value::as_u64);
+        let chunks = msg
+            .get("chunks")
+            .and_then(Value::as_u64)
+            .and_then(|c| u32::try_from(c).ok());
+        let sha = str_field(msg, "sha256").and_then(unhex32);
+        let (Some(size), Some(chunks), Some(sha256)) = (size, chunks, sha) else {
+            return error(req, "bad_request", "Upload needs size, chunks and sha256.");
+        };
+        if size == 0 || chunks == 0 {
+            return error(req, "bad_request", "The run is empty.");
+        }
+        if !matches!(self.state, State::Idle | State::Done) {
+            return error(
+                req,
+                "state",
+                "The box takes a new run only when it is idle or done.",
+            );
+        }
+        if self.started.contains(run_id) {
+            return error(
+                req,
+                "state",
+                "This run id was started already. Use a new one.",
+            );
+        }
+        self.reason = None;
+        self.state = State::Idle;
+        self.run = Some(Run {
+            id: run_id.into(),
+            name: name.into(),
+            size,
+            sha256,
+            chunks_total: chunks,
+            next: 0,
+            received_bytes: 0,
+            hasher: Sha256::new(),
+            slots: VecDeque::new(),
+            bytes_sent: 0,
+            active: true,
+            loaded_at: None,
+            last_want: None,
+        });
+        Value::Object(ok(req))
+    }
+
+    fn chunk(
+        &mut self,
+        req: u64,
+        msg: &Value,
+        data: Option<ChunkData>,
+        now: Instant,
+        out: &mut Vec<Out>,
+    ) -> Value {
+        let run_id = str_field(msg, "run_id");
+        let index = msg
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|i| u32::try_from(i).ok());
+        let size = msg.get("size").and_then(Value::as_u64);
+        let packed_size = msg.get("packed_size").and_then(Value::as_u64);
+        let sha = str_field(msg, "sha256").and_then(unhex32);
+        let (Some(run_id), Some(index), Some(size), Some(packed_size), Some(sha256), Some(data)) =
+            (run_id, index, size, packed_size, sha, data)
+        else {
+            return error(
+                req,
+                "bad_request",
+                "A chunk needs run_id, index, size, packed_size and sha256.",
+            );
+        };
+        let Some(run) = self.run.as_ref().filter(|r| r.id == run_id) else {
+            return error(req, "unknown_run", "The box has no run with this id.");
+        };
+        if index < run.next {
+            self.duplicates += 1;
+            let mut m = ok(req);
+            m.insert("duplicate".into(), true.into());
+            return Value::Object(m);
+        }
+        if !run.active {
+            return error(req, "state", "This run is over.");
+        }
+        if index != run.next {
+            return error(
+                req,
+                "state",
+                &format!("The box wants chunk {} next.", run.next),
+            );
+        }
+        if index >= run.chunks_total {
+            return error(req, "bad_request", "The run has no chunk with this index.");
+        }
+        if run.slots.len() >= SLOTS {
+            return error(req, "state", "No slot is free. Wait for want.");
+        }
+        let last = index + 1 == run.chunks_total;
+
+        let checked = match data {
+            ChunkData::Bytes(packed) if packed.len() as u64 == packed_size => {
+                self.check_chunk(&packed, size, &sha256, last)
+            }
+            _ => None,
+        };
+        let Some(raw) = checked else {
+            self.fail("chunk_check", out);
+            return error(
+                req,
+                "chunk_check",
+                "The chunk did not pass the check. Nothing of it was sent.",
+            );
+        };
+        let cmds = split_commands(Framing::Gpgl, &raw).expect("checked above");
+        let run = self.run.as_mut().expect("the run is there");
+        run.hasher.update(&raw);
+        run.received_bytes += raw.len() as u64;
+        run.slots.push_back(Slot {
+            raw,
+            cmds,
+            next_cmd: 0,
+        });
+        run.next += 1;
+        if run.next == run.chunks_total {
+            let whole: [u8; 32] = run.hasher.clone().finalize().into();
+            if whole != run.sha256 || run.received_bytes != run.size {
+                self.fail("run_check", out);
+                return error(
+                    req,
+                    "run_check",
+                    "The whole run does not match its size or hash.",
+                );
+            }
+        }
+        let run = self.run.as_mut().expect("the run is there");
+        match self.state {
+            State::Idle if run.next >= run.chunks_total.min(SLOTS as u32) => {
+                run.loaded_at = Some(now);
+                self.set_state(State::Loaded, out);
+            }
+            State::Stalled => self.set_state(State::Running, out),
+            _ => {}
+        }
+        self.want(out);
+        let mut m = ok(req);
+        m.insert("duplicate".into(), false.into());
+        Value::Object(m)
+    }
+
+    /// Check a chunk: size limits, unpack, size, hash, whole commands. Gives
+    /// the raw bytes.
+    fn check_chunk(
+        &self,
+        packed: &[u8],
+        size: u64,
+        sha256: &[u8; 32],
+        last: bool,
+    ) -> Option<Vec<u8>> {
+        if packed.len() > self.slot_bytes || size > self.chunk_max_bytes as u64 || size == 0 {
+            return None;
+        }
+        let raw = unpack_limited(packed, size)?;
+        if raw.len() as u64 != size || Sha256::digest(&raw).as_slice() != sha256 {
+            return None;
+        }
+        split_commands(Framing::Gpgl, &raw).ok()?;
+        if last && self.driver == "silhouette-gpgl" && !raw.ends_with(b"H\x03") {
+            return None;
+        }
+        Some(raw)
+    }
+
+    /// The run id of a start, pause, resume or stop, checked against the run.
+    fn run_of<'a>(&self, req: u64, msg: &'a Value) -> Result<&'a str, Value> {
+        let Some(run_id) = str_field(msg, "run_id") else {
+            return Err(error(req, "bad_request", "The run id is missing."));
+        };
+        match &self.run {
+            None => Err(error(req, "state", "No run is loaded.")),
+            Some(r) if r.id != run_id => Err(error(
+                req,
+                "unknown_run",
+                "The box has no run with this id.",
+            )),
+            Some(_) => Ok(run_id),
+        }
+    }
+
+    fn start(&mut self, conn: ConnId, req: u64, msg: &Value, out: &mut Vec<Out>) -> Value {
+        let run_id = match self.run_of(req, msg) {
+            Ok(id) => id.to_string(),
+            Err(e) => return e,
+        };
+        if !self.is_holder(conn) {
+            return error(
+                req,
+                "state",
+                "Only the app that holds the box can start a run.",
+            );
+        }
+        if self.started.contains(&run_id) {
+            return Value::Object(ok(req));
+        }
+        if self.state != State::Loaded {
+            return error(req, "state", "The run is not loaded yet.");
+        }
+        self.started.insert(run_id);
+        self.budget = 0;
+        self.set_state(State::Running, out);
+        Value::Object(ok(req))
+    }
+
+    fn pause(&mut self, req: u64, msg: &Value, out: &mut Vec<Out>) -> Value {
+        if let Err(e) = self.run_of(req, msg) {
+            return e;
+        }
+        match self.state {
+            State::Running | State::Stalled => self.set_state(State::Paused, out),
+            State::Paused => {}
+            _ => return error(req, "state", "The run is not running."),
+        }
+        Value::Object(ok(req))
+    }
+
+    fn resume(&mut self, conn: ConnId, req: u64, msg: &Value, out: &mut Vec<Out>) -> Value {
+        if let Err(e) = self.run_of(req, msg) {
+            return e;
+        }
+        if !self.is_holder(conn) {
+            return error(
+                req,
+                "state",
+                "Only the app that holds the box can resume a run.",
+            );
+        }
+        match self.state {
+            State::Paused => {
+                self.budget = 0;
+                self.set_state(State::Running, out);
+            }
+            State::Running | State::Stalled => {}
+            _ => return error(req, "state", "The run is not paused."),
+        }
+        Value::Object(ok(req))
+    }
+
+    fn stop(&mut self, req: u64, msg: &Value, out: &mut Vec<Out>) -> Value {
+        if let Err(e) = self.run_of(req, msg) {
+            return e;
+        }
+        match self.state {
+            State::Running | State::Stalled | State::Paused | State::Sent => {
+                self.drop_run();
+                self.reason = None;
+                self.set_state(State::Stopped, out);
+            }
+            // Not started: nothing was sent, so the box just drops it.
+            State::Idle | State::Loaded if self.run.as_ref().is_some_and(|r| r.active) => {
+                self.drop_run();
+                self.reason = Some("stopped".into());
+                self.set_state(State::Idle, out);
+            }
+            _ => {}
+        }
+        Value::Object(ok(req))
+    }
+
+    fn set_waiting(&mut self, conn: ConnId, req: u64, msg: &Value) -> Value {
+        if !self.is_holder(conn) {
+            return error(
+                req,
+                "not_holder",
+                "Only the app that holds the box can say what to do next.",
+            );
+        }
+        let mut fields = msg.clone();
+        if let Some(o) = fields.as_object_mut() {
+            o.remove("type");
+            o.remove("req");
+        }
+        match serde_json::from_value::<Wait>(fields) {
+            Ok(w) if w.wait_id.is_none() && w.actions.is_empty() => self.waiting = None,
+            Ok(w) => self.waiting = Some(w),
+            Err(_) => {
+                return error(
+                    req,
+                    "bad_request",
+                    "Waiting needs wait_id, job, step and actions.",
+                );
+            }
+        }
+        Value::Object(ok(req))
+    }
+
+    fn update(&mut self, req: u64, msg: &Value) -> Value {
+        match str_field(msg, "action") {
+            Some("check") => {}
+            Some("install") => {
+                if matches!(
+                    self.state,
+                    State::Loaded | State::Running | State::Stalled | State::Paused | State::Sent
+                ) {
+                    return error(req, "update", "The box does not update during a run.");
+                }
+            }
+            _ => return error(req, "bad_request", "The action must be check or install."),
+        }
+        let mut m = ok(req);
+        m.insert("available".into(), Value::Null);
+        Value::Object(m)
+    }
+
+    // ----- Time -----
+
+    /// Move time on: the plotter takes bytes, timers run out.
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Out> {
+        let mut out = Vec::new();
+        let dt = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+
+        if self.pairing_until.is_some_and(|t| now >= t) {
+            self.pairing_until = None;
+            if let Some(p) = self.pending_pair.take() {
+                out.push(Out::To(
+                    p.conn,
+                    json!({"type": "pair_failed", "reason": "timeout"}),
+                ));
+            }
+        }
+
+        if self.state == State::Loaded
+            && self
+                .run
+                .as_ref()
+                .and_then(|r| r.loaded_at)
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.load_timeout)
+        {
+            self.drop_run();
+            self.reason = Some("not started".into());
+            self.set_state(State::Idle, &mut out);
+        }
+
+        if self.state == State::Running {
+            self.budget = if self.speed == u64::MAX {
+                u128::MAX
+            } else {
+                self.budget
+                    .saturating_add(u128::from(self.speed).saturating_mul(dt.as_nanos()))
+            };
+            self.feed_plotter(&mut out);
+        } else if self.state == State::Stalled
+            && self.run.as_ref().is_some_and(|r| !r.slots.is_empty())
+        {
+            self.set_state(State::Running, &mut out);
+        }
+        self.emit(&mut out);
+        out
+    }
+
+    /// Give whole commands to the plotter while the budget lasts. Every point
+    /// between two commands is a safe point for a pause.
+    fn feed_plotter(&mut self, out: &mut Vec<Out>) {
+        loop {
+            let run = self.run.as_mut().expect("a running run");
+            let Some(slot) = run.slots.front_mut() else {
+                if run.next < run.chunks_total {
+                    self.budget = 0;
+                    self.set_state(State::Stalled, out);
+                } else {
+                    // The last command was accepted. The test plotter is ready
+                    // at once.
+                    run.active = false;
+                    self.set_state(State::Sent, out);
+                    self.set_state(State::Done, out);
+                }
+                return;
+            };
+            let Some(cmd) = slot.cmds.get(slot.next_cmd).cloned() else {
+                run.slots.pop_front();
+                self.want(out);
+                continue;
+            };
+            let len = cmd.len() as u64;
+            let cost = u128::from(len) * NANOS_PER_SEC;
+            if cost > self.budget {
+                return;
+            }
+            self.budget -= cost;
+            self.received.extend_from_slice(&slot.raw[cmd]);
+            run.bytes_sent += len;
+            slot.next_cmd += 1;
+        }
+    }
+
+    // ----- Helpers -----
+
+    /// Ask for the next chunk when a slot is free. The box asks for one chunk
+    /// at a time and never twice for the same index. `want` goes to every
+    /// connection: sending a chunk needs no hold, so an app that reconnected
+    /// gets it without holding again.
+    fn want(&mut self, out: &mut Vec<Out>) {
+        if !matches!(self.state, State::Running | State::Stalled | State::Paused) {
+            return;
+        }
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        if !run.active
+            || run.slots.len() >= SLOTS
+            || run.next >= run.chunks_total
+            || run.last_want == Some(run.next)
+        {
+            return;
+        }
+        run.last_want = Some(run.next);
+        let want = json!({"type": "want", "run_id": run.id, "index": run.next});
+        for &id in self.conns.keys() {
+            out.push(Out::To(id, want.clone()));
+        }
+    }
+
+    fn to_holder(&self, msg: &Value, out: &mut Vec<Out>) {
+        for (&id, _) in self.conns.iter().filter(|&(&id, _)| self.is_holder(id)) {
+            out.push(Out::To(id, msg.clone()));
+        }
+    }
+
+    fn drop_run(&mut self) {
+        if let Some(r) = self.run.as_mut() {
+            r.active = false;
+            r.slots.clear();
+        }
+    }
+
+    fn fail(&mut self, reason: &str, out: &mut Vec<Out>) {
+        self.drop_run();
+        self.reason = Some(reason.into());
+        self.set_state(State::Failed, out);
+    }
+
+    /// Change the state and push it.
+    fn set_state(&mut self, state: State, out: &mut Vec<Out>) {
+        self.state = state;
+        self.emit(out);
+    }
+
+    /// Push the state to every connection when it changed since the last push.
+    fn emit(&mut self, out: &mut Vec<Out>) {
+        let now = self.state_msg();
+        if self.last_pushed.as_ref() == Some(&now) {
+            return;
+        }
+        let v = serde_json::to_value(&now).expect("serializes");
+        for &id in self.conns.keys() {
+            out.push(Out::To(id, v.clone()));
+        }
+        self.last_pushed = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunks::prepare_run;
+    use crate::conn::PairedKey;
+
+    #[test]
+    fn slow_speed_moves_at_its_rate() {
+        let t0 = Instant::now();
+        let cfg = FakeBoxConfig {
+            keys: vec![PairedKey {
+                box_id: BOX_ID.into(),
+                key_id: [1; 16],
+                key: [9; 32],
+            }],
+            ..FakeBoxConfig::default()
+        };
+        let mut m = Machine::new(&cfg, t0);
+        let intro = AppIntro {
+            versions: vec![1],
+            key_id: [1; 16],
+        };
+        assert!(m.admit(1, &intro, t0).is_ok());
+        m.connected(1, [0; 32]);
+        let run: Vec<u8> = (0..40)
+            .flat_map(|i| format!("M{i},{i}\x03").into_bytes())
+            .collect();
+        let p = prepare_run(&run, Framing::Gpgl, 8 << 20, 2 << 20).unwrap();
+        let c = &p.chunks[0];
+        m.handle(
+            1,
+            &json!({"type": "hold", "req": 1, "job_id": "j", "job_name": "J",
+                    "holder_id": "h", "holder_name": "H"}),
+            None,
+            t0,
+        );
+        m.handle(
+            1,
+            &json!({"type": "upload", "req": 2, "run_id": "r", "name": "R", "kind": "stream",
+                    "size": p.size, "sha256": hex(&p.sha256), "chunks": p.chunks.len()}),
+            None,
+            t0,
+        );
+        m.handle(
+            1,
+            &json!({"type": "chunk", "req": 3, "run_id": "r", "index": 0,
+                    "size": c.raw.len(), "packed_size": c.packed.len(), "sha256": hex(&c.sha256)}),
+            Some(ChunkData::Bytes(c.packed.clone())),
+            t0,
+        );
+        assert_eq!(m.state, State::Loaded);
+        m.set_speed(100);
+        m.handle(
+            1,
+            &json!({"type": "start", "req": 4, "run_id": "r"}),
+            None,
+            t0,
+        );
+        assert_eq!(m.state, State::Running);
+        // One second in ticks of 2 ms, at 100 bytes per second.
+        let mut t = t0;
+        for _ in 0..500 {
+            t += Duration::from_millis(2);
+            m.tick(t);
+        }
+        let sent = m.state_msg().bytes_sent;
+        assert!(sent > 90 && sent <= 100, "{sent} bytes in one second");
+        assert_eq!(m.received(), &run[..sent as usize]);
+    }
+}

@@ -7,6 +7,8 @@
 pub mod chunks;
 pub mod conn;
 pub mod error;
+#[cfg(feature = "fake-box")]
+pub mod fake_box;
 pub mod kem;
 pub mod messages;
 pub mod pairing;
