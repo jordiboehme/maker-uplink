@@ -186,7 +186,7 @@ The key itself never travels.
   3. An index that is already stored or sent gets ok with `"duplicate":true`, and the data is discarded.
   4. A run that is over, or that waits to fail after a bad chunk, gets `state`.
   5. An index that is not `chunk_next` gets `state`.
-  6. A chunk that comes while both slots are full gets `state`; the app waits for `want`. The box counts the slots when the `chunk` request comes, before its data frames. When no slot was free then, the answer is `state`, also when a slot became free during the data frames. When two connections send the same chunk at once, the one that ends first stores it and the other gets ok with `"duplicate":true`. This is a rule of the box. The fake box in the client crate counts the slots at the end.
+  6. A chunk that comes while both slots are full gets `state`; the app waits for `want`. The box counts the slots when the `chunk` request comes, before its data frames. When no slot was free then, the answer is `state`, also when a slot became free during the data frames. When two connections send the same chunk at once, the chunk is stored once. The other connection gets ok with `"duplicate":true`, or `state` when it had no slot and ends before the chunk is stored. This is a rule of the box. The fake box in the client crate counts the slots at the end.
   7. The chunk check (see Chunks). It answers ok, or `chunk_check`.
 
   When the check fails before the start, the run is dropped and the state is `idle` with the reason `chunk_check`. When it fails after the start, the run fails at the chunk boundary before the bad chunk: the chunk that is being sent (it was checked) finishes, nothing after it is sent, not even `H`, and the run is `failed` with the reason `chunk_check`. When no checked chunk is left to send (the run is stalled, or was paused while stalled), it fails at once. Otherwise a paused run stays paused; after `resume` it finishes its chunk and fails. From the bad chunk on, `chunk_next` is null, the box sends no `want` for this run and every further `chunk` of it gets `state`.
@@ -261,7 +261,7 @@ Vectors: `docs/vectors/chunks.json`. `boundaries` are byte offsets into the run,
 
 A run is `loaded` when chunks 0 to `min(2, chunks) - 1` have arrived and were checked. With 1 or 2 chunks, everything is on the box before the start.
 
-With 3 or more chunks the run is streamed. After `start` the box sends `want` for each free slot. When the box reaches the end of a slot and the next chunk is missing, the state is `stalled` until it arrives. There is no timeout. The plotter just waits. Stop always works.
+With 3 or more chunks the run is streamed. After `start` the box sends `want` for each free slot. A slot is free when the plotter accepted the last command of its chunk. When the box reaches the end of a slot and the next chunk is missing, the state is `stalled` until it arrives. There is no timeout. The plotter just waits. Stop always works.
 
 The last chunk must end with `H` and ETX for the driver `silhouette-gpgl` (see The chunk check). The box checks the whole-run hash when the last chunk arrives. A mismatch fails the run with the code `run_check`. For a streamed run that can be after the knife has moved. The chunk hashes have already caught a broken chunk before it was sent.
 

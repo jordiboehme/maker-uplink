@@ -4,9 +4,10 @@
 // no connections: the core turns each Outcome into an answer, and after each
 // call it takes the want and the save this left behind.
 //
-// The driver gets whole commands from the front slot, in order and once.
-// After a failed write, a stop or a failure, nothing more goes to the driver
-// for that run.
+// The driver gets whole commands from the slots, in order and once. A slot is
+// free when the plotter accepted its last command (Driver::accepted). After a
+// failed write, a stop or a failure, nothing more goes to the driver for that
+// run.
 #pragma once
 
 #include <array>
@@ -96,6 +97,9 @@ class RunMachine {
   struct Filled {
     size_t slot;
     size_t packed;
+    // Set when the driver took its last command: the run offset where it
+    // ends. The slot is free once the plotter accepted that far.
+    std::optional<uint64_t> end;
   };
   // A chunk whose data frames are being read into a slot.
   struct Receiving {
@@ -113,8 +117,11 @@ class RunMachine {
   std::optional<Outcome> check_run(const ParsedRequest &p) const;
   bool slot_free(size_t slot) const;
   void set_loaded(uint64_t now_ms);
-  // Gives whole commands to the driver while it takes them.
+  // Gives whole commands to the driver while it takes them, and frees the
+  // slots the plotter accepted.
   void feed(uint64_t now_ms);
+  // The slot whose commands are being given to the driver, if any.
+  Filled *feeding();
   // A started run ends: done, failed or stopped. Nothing more is sent.
   void end(BoxState state, std::optional<std::string> reason, uint64_t now_ms);
   // A run that was not started is dropped: idle (or no_machine) with reason.
@@ -150,12 +157,14 @@ class RunMachine {
   uint64_t loaded_at_ms_ = 0;
   uint64_t bytes_sent_ = 0;
 
-  // The slots: chunks in order, the front one is being sent.
+  // The slots: chunks in order. The front ones may wait for the plotter to
+  // accept them; the first one without an end is being fed.
   std::array<Filled, kSlots> queue_{};
   size_t queued_ = 0;
-  std::unique_ptr<ChunkReader> reader_;  // of the front slot
+  std::unique_ptr<ChunkReader> reader_;  // of the slot being fed
   std::vector<uint8_t> command_;         // the command being sent
   size_t command_sent_ = 0;              // bytes of it the driver took
+  uint64_t offered_ = 0;                 // run bytes the driver took
   std::vector<Receiving> receiving_;     // at most kSlots
 
   // The end of the last run: the plotter must be unplugged and plugged in

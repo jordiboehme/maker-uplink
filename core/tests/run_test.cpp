@@ -128,6 +128,8 @@ TEST_CASE("stalls_at_chunk_boundary_and_resumes_when_chunk_arrives") {
   REQUIRE(f.box.advance_until([&] { return f.state() == BoxState::Stalled; }));
   CHECK(f.box.driver.total() == run.first(2).size());
   CHECK(f.view().chunk_next == 2u);
+  // The want for chunk 2 came when the plotter had accepted chunk 0.
+  CHECK(wants(f.app->pushes()) == std::vector<uint32_t>{2});
   // There is no timeout: it just waits.
   f.box.advance(10000);
   CHECK(f.state() == BoxState::Stalled);
@@ -546,7 +548,10 @@ TEST_CASE("sent_becomes_done_when_driver_reports_idle") {
   load(*f.app, run);
   check_ok(f.app->request(run_req("start", "r1")));
   REQUIRE(f.box.advance_until([&] { return f.state() == BoxState::Sent; }));
+  // Sent: the plotter accepted the last command.
   CHECK(f.box.driver.total() == run.whole.size());
+  CHECK(f.view().bytes_sent == run.whole.size());
+  CHECK(f.box.driver.accepted(f.box.now()) == run.whole.size());
   CHECK(!f.box.driver.machine_idle(f.box.now()));
   const uint64_t sent_at = f.box.now();
   REQUIRE(f.box.advance_until([&] { return f.state() == BoxState::Done; }));
@@ -631,26 +636,82 @@ TEST_CASE("short_press_pauses_running_run_before_event") {
   CHECK(f.state() == BoxState::Paused);
 }
 
+TEST_CASE("a_slot_is_free_when_the_plotter_accepted_its_last_command") {
+  Fixture f(100000);  // 100 bytes per ms: the plotter's 4 KiB buffer takes 41 ms to run dry
+  const TestRun run = make_run("r1", 3, 6000);
+  load(*f.app, run);
+  check_ok(f.app->request(run_req("start", "r1")));
+  bool wanted = false;
+  REQUIRE(f.box.advance_until([&] {
+    wanted = !wants(f.app->pushes()).empty();
+    return wanted;
+  }));
+  // Chunk 0 is accepted when chunk 2 is wanted, not only handed to the driver.
+  CHECK(f.box.driver.accepted(f.box.now()) >= run.raw[0].size());
+  CHECK(f.view().bytes_sent >= run.raw[0].size());
+}
+
 TEST_CASE("drop_mid_data_frames_keeps_chunk_next") {
   Fixture f;
-  const TestRun run = make_run("r1", 1, 150000, true);
+  const TestRun run = make_run("r1", 2, 150000, true);
   REQUIRE(run.frames(0).size() >= 2);
   check_ok(f.app->request(run.upload_json()));
   {
-    auto other = std::make_unique<TestApp>(f.box, test_key(2));
-    other->send_json(run.chunk_json(0));
-    other->send_plain(0x02, run.frames(0)[0]);
-    other->disconnect();
+    // The app goes away in the middle of the data frames.
+    auto gone = std::make_unique<TestApp>(f.box, test_key(2));
+    gone->send_json(run.chunk_json(0));
+    gone->send_plain(0x02, run.frames(0)[0]);
+    gone->disconnect();
   }
+  // The box closes an app that sends JSON where a data frame must come. The
+  // hub has not called on_disconnect yet.
+  TestApp broken(f.box, test_key(3));
+  broken.send_json(run.chunk_json(0));
+  broken.send_plain(0x02, run.frames(0)[0]);
+  broken.send_json(R"({"type":"state","req":7})");
+  CHECK(broken.closed());
+
   StateView v = f.view();
   CHECK(v.state == BoxState::Idle);
   CHECK(v.chunk_next == 0u);
   CHECK(f.box.core().snapshot().connections == 1);
+  // Both slots are free again: a slot that stayed taken would make chunk 1
+  // get state.
   check_ok(send_chunk(*f.app, run, 0));
+  check_ok(send_chunk(*f.app, run, 1));
   CHECK(f.state() == BoxState::Loaded);
+  // Four connections work again.
+  TestApp b(f.box, test_key(2));
+  TestApp c(f.box, test_key(3));
+  TestApp d(f.box, test_key(1));
+  CHECK(b.open());
+  CHECK(c.open());
+  CHECK(d.open());
   check_ok(f.app->request(run_req("start", "r1")));
   REQUIRE(f.box.advance_until([&] { return f.state() == BoxState::Done; }));
   CHECK(f.box.driver.sha256() == run.sha());
+}
+
+TEST_CASE("a_new_upload_ends_chunks_in_flight") {
+  // A chunk whose frames were still coming when the run was dropped and sent
+  // again (same id, never started) must not be stored for the new run.
+  Fixture f;
+  TestApp other(f.box, test_key(2));
+  const TestRun run = make_run("r1", 2, 150000, true);
+  check_ok(f.app->request(run.upload_json()));
+  other.send_json(R"({"req":40,)" + run.chunk_json(0).substr(1));
+  const std::vector<Bytes> frames = run.frames(0);
+  other.send_plain(0x02, frames[0]);
+  check_ok(f.app->request(run_req("stop", "r1")));
+  check_ok(f.app->request(run.upload_json()));
+  for (size_t i = 1; i < frames.size(); i++) other.send_plain(0x02, frames[i]);
+  const std::vector<JsonDocument> answers = other.answers();
+  REQUIRE(answers.size() == 1);
+  check_code(answers[0], "state");
+  CHECK(f.view().chunk_next == 0u);
+  check_ok(send_chunk(*f.app, run, 0));
+  check_ok(send_chunk(*f.app, run, 1));
+  CHECK(f.state() == BoxState::Loaded);
 }
 
 TEST_CASE("two_connections_send_the_same_chunk_at_once") {

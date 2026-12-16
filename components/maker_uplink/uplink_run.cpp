@@ -228,16 +228,16 @@ Outcome RunMachine::chunk_end(ConnId conn, const ParsedRequest &p, uint64_t now_
     if (!started_) {
       drop("chunk_check");
     } else {
-      // The chunk in a slot (it was checked) finishes; then the run fails.
+      // The chunk being fed (it was checked) finishes; then the run fails.
       failing_ = true;
-      if (queued_ == 0) end(BoxState::Failed, "chunk_check", now_ms);
+      if (feeding() == nullptr) end(BoxState::Failed, "chunk_check", now_ms);
     }
     return Outcome::fail(ErrorCode::ChunkCheck, "The chunk did not pass the check. Nothing of it was sent.");
   }
 
   *hash_ = run_hash;
   raw_received_ += p.size;
-  queue_[queued_++] = Filled{got->slot, got->len};
+  queue_[queued_++] = Filled{got->slot, got->len, std::nullopt};
   next_++;
   if (last) {
     uint8_t digest[32];
@@ -286,6 +286,7 @@ Outcome RunMachine::start(const ParsedRequest &p, bool holder) {
   remember_start(run_id_);
   driver_.begin_run();
   bytes_sent_ = 0;
+  offered_ = 0;
   command_.clear();
   command_sent_ = 0;
   state_ = BoxState::Running;
@@ -405,6 +406,13 @@ void RunMachine::tick(uint64_t now_ms) {
   want_next();
 }
 
+RunMachine::Filled *RunMachine::feeding() {
+  for (size_t i = 0; i < queued_; i++) {
+    if (!queue_[i].end) return &queue_[i];
+  }
+  return nullptr;
+}
+
 void RunMachine::feed(uint64_t now_ms) {
   if (!sending(state_)) return;
   if (driver_.write_failed()) {
@@ -416,7 +424,9 @@ void RunMachine::feed(uint64_t now_ms) {
       // A command the driver took in part finishes, also when paused.
       if (state_ != BoxState::Running && state_ != BoxState::Paused) break;
       const std::span<const uint8_t> rest = std::span<const uint8_t>(command_).subspan(command_sent_);
-      command_sent_ += std::min(driver_.offer(rest, now_ms), rest.size());
+      const size_t took = std::min(driver_.offer(rest, now_ms), rest.size());
+      command_sent_ += took;
+      offered_ += took;
       if (driver_.write_failed()) {
         end(BoxState::Failed, "write_error", now_ms);
         return;
@@ -426,18 +436,20 @@ void RunMachine::feed(uint64_t now_ms) {
     }
     // A command boundary: a safe point.
     if (state_ != BoxState::Running) break;
-    if (queued_ == 0) {
+    Filled *slot = feeding();
+    if (slot == nullptr) {
       if (failing_) {
         // The chunk boundary before the chunk that failed its check.
         end(BoxState::Failed, "chunk_check", now_ms);
         return;
       }
-      state_ = next_ < chunks_ ? BoxState::Stalled : BoxState::Sent;
+      // With chunks missing the run waits for the next one. Else it waits
+      // for the plotter to accept the rest (below).
+      if (next_ < chunks_) state_ = BoxState::Stalled;
       break;
     }
     if (!reader_) {
-      reader_ = std::make_unique<ChunkReader>(
-          std::span<const uint8_t>(slot_memory_.slot(queue_[0].slot), queue_[0].packed));
+      reader_ = std::make_unique<ChunkReader>(std::span<const uint8_t>(slot_memory_.slot(slot->slot), slot->packed));
     }
     if (reader_->next_command(command_) == 0) {
       if (reader_->failed()) {
@@ -445,16 +457,22 @@ void RunMachine::feed(uint64_t now_ms) {
         end(BoxState::Failed, "box_error", now_ms);
         return;
       }
-      // Its last command was taken: the slot is free.
+      // The driver took its last command. The slot is free once the plotter
+      // accepted it.
       reader_.reset();
-      queue_[0] = queue_[1];
-      queued_--;
-      want_next();
+      slot->end = offered_;
       continue;
     }
     command_sent_ = 0;
   }
-  if (sending(state_)) bytes_sent_ = driver_.accepted(now_ms);
+  bytes_sent_ = driver_.accepted(now_ms);
+  while (queued_ > 0 && queue_[0].end && bytes_sent_ >= *queue_[0].end) {
+    queue_[0] = queue_[1];
+    queued_--;
+    want_next();
+  }
+  // The plotter accepted the last command.
+  if (state_ == BoxState::Running && queued_ == 0 && next_ >= chunks_) state_ = BoxState::Sent;
 }
 
 void RunMachine::end(BoxState state, std::optional<std::string> reason, uint64_t now_ms) {
@@ -483,6 +501,8 @@ void RunMachine::drop(const char *reason) {
 }
 
 void RunMachine::clear_slots() {
+  // A chunk whose frames are still coming is not kept for a later run.
+  receiving_.clear();
   queued_ = 0;
   reader_.reset();
   command_.clear();
