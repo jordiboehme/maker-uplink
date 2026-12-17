@@ -56,7 +56,8 @@ TEST_CASE("handshake_vector_responder") {
     CHECK(hex_encode(h.data(), h.size()) == c["handshake_hash_hex"].as<std::string>());
     REQUIRE(r.split());
 
-    for (JsonObject t : c["transport"].as<JsonArray>()) {
+    const JsonArray transport = c["transport"].as<JsonArray>();
+    for (JsonObject t : transport) {
       const std::vector<uint8_t> plain = hex_decode(t["plaintext_hex"].as<std::string>());
       const std::vector<uint8_t> cipher = hex_decode(t["ciphertext_hex"].as<std::string>());
       std::vector<uint8_t> out;
