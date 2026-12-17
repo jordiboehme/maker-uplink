@@ -417,10 +417,22 @@ impl Machine {
         self.conns.clear();
         self.pending_pair = None;
         self.pairing_until = None;
-        // The hold is in flash: it lasts until `release` or a take-over. The
-        // holder is away from now on (see `track_away`).
+        // The hold is in flash: it lasts until `release` or a take-over. No
+        // connection holds the box now, so the next `track_away` (at the
+        // next tick, or at the next `hold` or `upload`) starts the away time
+        // again.
         self.away_since = None;
         self.waiting = None;
+        // RAM is lost: the repeat of a reset and the started run ids, except
+        // the run in flash.
+        self.reset_for = None;
+        let in_flash = self
+            .run
+            .as_ref()
+            .map(|r| r.id.clone())
+            .filter(|id| self.started.contains(id));
+        self.started.clear();
+        self.started.extend(in_flash);
         // A disconnect of the plotter is not kept in flash, only the reset
         // mark (a disconnect and a connect).
         if !self.replugged_since_end {
@@ -919,12 +931,15 @@ impl Machine {
         if size == 0 || chunks == 0 {
             return error(req, "bad_request", "The run is empty.");
         }
-        if !matches!(self.state, State::Idle | State::Done) {
+        if !matches!(self.state, State::Idle | State::Done | State::NoMachine) {
             return error(
                 req,
                 "state",
                 "The box takes a new run only when it is idle or done.",
             );
+        }
+        if !self.plugged {
+            return error(req, "state", "No plotter is connected. Plug it in first.");
         }
         if self.started.contains(run_id) {
             return error(

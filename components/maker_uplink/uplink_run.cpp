@@ -134,9 +134,10 @@ Outcome RunMachine::upload(const ParsedRequest &p) {
   if (!read_sha(p.sha256, sha) || p.size == 0 || p.chunks == 0) {
     return Outcome::fail(ErrorCode::BadRequest, "A run needs a size, chunks and a SHA-256 in 64 hex characters.");
   }
-  if (!machine_ || (state_ != BoxState::Idle && state_ != BoxState::Done)) {
+  if (state_ != BoxState::Idle && state_ != BoxState::Done && state_ != BoxState::NoMachine) {
     return Outcome::fail(ErrorCode::State, "The box takes a new run only when it is idle or done.");
   }
+  if (!machine_) return Outcome::fail(ErrorCode::State, "No plotter is connected. Plug it in first.");
   if (was_started(p.run_id)) return Outcome::fail(ErrorCode::State, "This run id was started before. Use a new one.");
 
   clear_slots();
@@ -542,7 +543,10 @@ void RunMachine::want_next() {
 }
 
 void RunMachine::remember_start(const std::string &run_id) {
-  if (was_started(run_id)) return;
+  // Only the ring counts here: the current run is already marked started.
+  if (std::any_of(started_ids_.begin(), started_ids_.end(), [&](const std::string &id) { return id == run_id; })) {
+    return;
+  }
   started_ids_[started_pos_] = run_id;
   started_pos_ = (started_pos_ + 1) % kRememberedStarts;
 }

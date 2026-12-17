@@ -1987,3 +1987,67 @@ fn command_over_64_kib_fails_the_chunk_check() {
         }
     }
 }
+
+#[test]
+fn a_repeat_reset_done_after_a_restart_gets_state() {
+    let fb = FakeBox::start(config()).unwrap();
+    let a = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    fb.set_speed(0);
+    load(&a, "r1", &p);
+    run_req(&a, start("r1")).unwrap();
+    run_req(
+        &a,
+        Request::Stop {
+            run_id: "r1".into(),
+        },
+    )
+    .unwrap();
+    fb.plug_machine(false);
+    fb.plug_machine(true);
+    run_req(&a, reset_done("r1")).unwrap();
+    run_req(&a, reset_done("r1")).unwrap();
+    // The repeat works until the next upload or restart.
+    fb.power_cycle();
+    let b = open(&fb);
+    assert_eq!(
+        code(run_req(&b, reset_done("r1")).unwrap_err()),
+        ErrorCode::State
+    );
+}
+
+#[test]
+fn upload_without_a_plotter_names_the_plotter() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let p = prepare(&gpgl_run(5), 1 << 20);
+    hold(&conn, "h1", "Desk").unwrap();
+    fb.plug_machine(false);
+    match upload(&conn, "r1", &p).unwrap_err() {
+        ClientError::Box { code, message, .. } => {
+            assert_eq!(code, ErrorCode::State);
+            assert!(message.contains("plotter"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn started_run_ids_before_a_restart_are_forgotten_except_the_one_in_flash() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(5);
+    let p = prepare(&run, 1 << 20);
+    for id in ["r1", "r2"] {
+        load(&conn, id, &p);
+        run_req(&conn, start(id)).unwrap();
+        assert!(fb.wait_state(State::Done, T));
+    }
+    fb.power_cycle();
+    let conn = open(&fb);
+    hold(&conn, "h1", "Desk").unwrap();
+    // r2 is the run in flash: still known. r1 was only in memory.
+    assert_eq!(code(upload(&conn, "r2", &p).unwrap_err()), ErrorCode::State);
+    upload(&conn, "r1", &p).unwrap();
+}

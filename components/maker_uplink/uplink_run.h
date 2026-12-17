@@ -32,8 +32,8 @@ class RunMachine {
   static constexpr size_t kSlots = 2;
   // A loaded run that is not started within this time is dropped.
   static constexpr uint64_t kLoadTimeoutMs = 60000;
-  // The box remembers at least this many started run ids (and the one in
-  // flash), so none is started twice.
+  // The box remembers this many run ids started since it started (and the
+  // one in flash), so none is started twice.
   static constexpr size_t kRememberedStarts = 16;
 
   // What a request gets: ok, or an error with a message for people.

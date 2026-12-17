@@ -210,4 +210,71 @@ TEST_CASE("streamed_run_of_40_chunks_saves_at_most_6_times") {
   CHECK(box.store.data.run->state == BoxState::Done);
 }
 
+TEST_CASE("upload_without_a_plotter_names_the_plotter") {
+  // done survives a restart; the plotter is not plugged in yet.
+  TestBox box;
+  const TestRun run = make_run("r1", 1);
+  auto app = loaded(box, run);
+  check_ok(app->request(run_req("start", "r1")));
+  REQUIRE(box.advance_until([&] { return box.state() == BoxState::Done; }));
+  app.reset();
+  box.restart();
+  REQUIRE(box.state() == BoxState::Done);
+  TestApp back(box, test_key(1));
+  check_ok(back.request(hold_json("h1")));
+  const JsonDocument answer = back.request(make_run("r2", 1).upload_json());
+  check_code(answer, "state");
+  CAPTURE(answer.as<std::string>());
+  CHECK(answer["message"].as<std::string>().find("plotter") != std::string::npos);
+  // In no_machine too.
+  box.plug();
+  box.unplug();
+  REQUIRE(box.state() == BoxState::NoMachine);
+  const JsonDocument again = back.request(make_run("r3", 1).upload_json());
+  check_code(again, "state");
+  CHECK(again["message"].as<std::string>().find("plotter") != std::string::npos);
+}
+
+TEST_CASE("a_repeat_reset_done_after_a_restart_gets_state") {
+  // A repeat of a reset that worked answers ok until the next upload or
+  // restart.
+  TestBox box;
+  const TestRun run = make_run("r1", 3, 20000);
+  auto app = loaded(box, run);
+  check_ok(app->request(run_req("start", "r1")));
+  box.advance(3);
+  check_ok(app->request(run_req("stop", "r1")));
+  box.unplug();
+  box.plug();
+  check_ok(app->request(run_req("reset_done", "r1")));
+  check_ok(app->request(run_req("reset_done", "r1")));
+  app.reset();
+  box.restart();
+  box.plug();
+  TestApp back(box, test_key(1));
+  check_code(back.request(run_req("reset_done", "r1")), "state");
+}
+
+TEST_CASE("started_run_ids_are_remembered_since_the_start_and_the_one_in_flash") {
+  TestBox box;
+  box.plug();
+  auto app = std::make_unique<TestApp>(box, test_key(1));
+  REQUIRE(app->request(hold_json("h1"))["type"] == "ok");
+  for (const char *id : {"r1", "r2"}) {
+    const TestRun run = make_run(id, 1);
+    load(*app, run);
+    check_ok(app->request(run_req("start", id)));
+    REQUIRE(box.advance_until([&] { return box.state() == BoxState::Done; }));
+  }
+  check_code(app->request(make_run("r1", 1).upload_json()), "state");
+  app.reset();
+  box.restart();
+  box.plug();
+  TestApp back(box, test_key(1));
+  check_ok(back.request(hold_json("h1")));
+  // r2 is the run in flash. r1 was only in memory.
+  check_code(back.request(make_run("r2", 1).upload_json()), "state");
+  check_ok(back.request(make_run("r1", 1).upload_json()));
+}
+
 TEST_SUITE_END();
