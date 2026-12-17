@@ -235,13 +235,13 @@ Also:
 
 A run is sent in chunks, so a run can be bigger than the memory of the box. The box keeps two chunks (two slots).
 
-Commands are split by the framing rule `gpgl`: `ESC` (0x1b) plus one byte is a command. Otherwise a command is the bytes up to and including ETX (0x03). A run that ends inside a command cannot be sent.
+Commands are split by the framing rule `gpgl`: `ESC` (0x1b) plus one byte is a command. Otherwise a command is the bytes up to and including ETX (0x03). A run that ends inside a command cannot be sent. The longest command is 65536 bytes, ETX included, for every driver.
 
 How to cut a run:
 
 1. Chunks hold whole commands. Add commands to a chunk, greedily, while the chunk stays at most `chunk_max_bytes` raw.
 2. If the raw-deflate size of a chunk is above `slot_bytes`, split the chunk in two at the command boundary nearest its middle. Repeat until every part fits. When two command boundaries are equally near the middle, the earlier one is used. A single command that is still above `slot_bytes` when packed cannot be sent. That is an error in the client.
-3. A single command above `chunk_max_bytes` cannot be sent. That is an error in the client.
+3. A single command above `chunk_max_bytes`, or above 65536 bytes (ETX included), cannot be sent. That is an error in the client. The 65536 bytes hold for every driver.
 4. Compress each chunk on its own as raw deflate (RFC 1951, no zlib header). The box can then unpack a chunk without the one before.
 5. The chunk `sha256` is of the raw (unpacked) bytes. The run `size` and `sha256` (in `upload`) are of the whole raw run.
 
@@ -253,7 +253,7 @@ Before any byte of a chunk reaches the plotter, the box checks it. A chunk fails
 2. The data frames follow the frame rules (see Frames) and hold exactly `packed_size` bytes.
 3. The packed bytes unpack as raw deflate to exactly `size` bytes. The box stops unpacking after `size` bytes, so a chunk cannot make it unpack more. The packed bytes end where the deflate stream ends; extra bytes fail.
 4. The SHA-256 of the raw bytes is `sha256`.
-5. The raw bytes are whole commands by the framing rule. A chunk that ends inside a command fails.
+5. The raw bytes are whole commands by the framing rule. A chunk that ends inside a command fails. Each command is at most 65536 bytes (ETX included), for every driver.
 6. Every command is on the driver's allow-list. The list belongs to the driver. For `silhouette-gpgl` it never has a command that starts with `FB` or `TB72`: both change the plotter's calibration for good. The list itself follows FlatCraft's GPGL facts (`docs/protocol/driving.md` and `docs/protocol/gpgl.md`, section "Safety allowlist", in the FlatCraft repository).
 7. For `silhouette-gpgl`: the last chunk of the run ends with `H` and ETX.
 

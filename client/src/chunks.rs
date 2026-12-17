@@ -14,6 +14,10 @@ use sha2::{Digest, Sha256};
 const ESC: u8 = 0x1b;
 const ETX: u8 = 0x03;
 
+/// The longest command the box takes, ETX included, for every driver. A
+/// chunk with a longer command fails the chunk check.
+pub const MAX_COMMAND_BYTES: usize = 65536;
+
 /// How a run is split into commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Framing {
@@ -145,7 +149,7 @@ fn fit(
 }
 
 /// Cut a run into chunks of at most `chunk_max_bytes` raw bytes, each packed to
-/// at most `slot_bytes`.
+/// at most `slot_bytes`. A command over [`MAX_COMMAND_BYTES`] is an error.
 pub fn prepare_run(
     run: &[u8],
     framing: Framing,
@@ -156,7 +160,8 @@ pub fn prepare_run(
         return Err(ChunkError::Empty);
     }
     let cmds = split_commands(framing, run)?;
-    if let Some(c) = cmds.iter().find(|c| c.len() > chunk_max_bytes) {
+    let longest = chunk_max_bytes.min(MAX_COMMAND_BYTES);
+    if let Some(c) = cmds.iter().find(|c| c.len() > longest) {
         return Err(ChunkError::CommandTooLarge {
             offset: c.start,
             len: c.len(),

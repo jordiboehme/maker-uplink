@@ -823,6 +823,10 @@ fn noise_run(len: usize) -> Vec<u8> {
             (x % 251) as u8 + 4
         })
         .collect();
+    // A box takes commands of at most 64 KiB: an ETX after every 1000 bytes.
+    for at in (1000..run.len()).step_by(1000).rev() {
+        run.insert(at, 0x03);
+    }
     run.push(0x03);
     run
 }
@@ -1935,4 +1939,51 @@ fn handshake_must_start_soon_after_the_intro() {
     assert!(wait_until(T, || {
         Connection::open(fb.addr(), &Credentials::Key(paired(KEY_ID, KEY)), T).is_ok()
     }));
+}
+
+/// A run of one chunk that is this one command, packed by hand: the client
+/// cutter refuses a command over 64 KiB.
+fn one_command_chunk(command: &[u8]) -> maker_uplink_client::chunks::Chunk {
+    use sha2::Digest as _;
+    use std::io::Write;
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(command).unwrap();
+    maker_uplink_client::chunks::Chunk {
+        index: 0,
+        raw: 0..command.len(),
+        sha256: sha2::Sha256::digest(command).into(),
+        packed: enc.finish().unwrap(),
+    }
+}
+
+#[test]
+fn command_over_64_kib_fails_the_chunk_check() {
+    use sha2::Digest as _;
+    for (len, passes) in [(65536usize, true), (65537, false)] {
+        let fb = FakeBox::start(config()).unwrap();
+        let conn = open(&fb);
+        hold(&conn, "h1", "Desk").unwrap();
+        let mut command = vec![b'A'; len - 1];
+        command.push(0x03);
+        let chunk = one_command_chunk(&command);
+        conn.request_json(
+            obj(
+                json!({"type": "upload", "run_id": "r1", "name": "Long", "kind": "stream",
+                       "size": command.len(), "sha256": hex(&sha2::Sha256::digest(&command)),
+                       "chunks": 1}),
+            ),
+            T,
+        )
+        .unwrap();
+        let answer = conn.send_chunk("r1", &chunk, T);
+        if passes {
+            assert!(answer.is_ok(), "{len}: {answer:?}");
+            assert_eq!(fb.state().state, State::Loaded);
+        } else {
+            assert_eq!(code(answer.unwrap_err()), ErrorCode::ChunkCheck, "{len}");
+            let st = fb.state();
+            assert_eq!(st.state, State::Idle);
+            assert_eq!(st.reason.as_deref(), Some("chunk_check"));
+        }
+    }
 }

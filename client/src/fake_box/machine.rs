@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::chunks::{Framing, split_commands};
+use crate::chunks::{Framing, MAX_COMMAND_BYTES, split_commands};
 use crate::kem::{self, KEM_NAME};
 use crate::messages::{
     BoxInfo, DriverInfo, Hello, Holder, Limits, MachineInfo, State, StateMsg, Wait,
@@ -1057,7 +1057,8 @@ impl Machine {
         Value::Object(m)
     }
 
-    /// Check a chunk: size limits, unpack, size, hash, whole commands, and for
+    /// Check a chunk: size limits, unpack, size, hash, whole commands of at
+    /// most 64 KiB, and for
     /// `silhouette-gpgl` no `FB` or `TB72` and `H` with ETX at the end of the
     /// last chunk. Gives the raw bytes.
     fn check_chunk(
@@ -1075,6 +1076,10 @@ impl Machine {
             return None;
         }
         let cmds = split_commands(Framing::Gpgl, &raw).ok()?;
+        // No command is longer than 64 KiB, for every driver.
+        if cmds.iter().any(|c| c.len() > MAX_COMMAND_BYTES) {
+            return None;
+        }
         if self.driver == "silhouette-gpgl" {
             // The fake has only the forbidden part of the driver's list: `FB`
             // and `TB72` change the calibration for good.

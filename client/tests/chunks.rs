@@ -199,6 +199,27 @@ fn command_larger_than_limit_is_an_error() {
 }
 
 #[test]
+fn command_over_64_kib_is_an_error_for_every_driver() {
+    // The box refuses a command over 65536 bytes (ETX included), whatever
+    // chunk_max_bytes and slot_bytes are.
+    let mut exact = vec![b'A'; 65535];
+    exact.push(0x03);
+    let p = prepare_run(&exact, Framing::Gpgl, 8 << 20, 2 << 20).unwrap();
+    assert_eq!(p.chunks.len(), 1);
+    let mut over = b"M1,1\x03".to_vec();
+    over.extend(vec![b'A'; 65536]);
+    over.push(0x03);
+    let err = prepare_run(&over, Framing::Gpgl, 8 << 20, 2 << 20).unwrap_err();
+    assert_eq!(
+        err,
+        ChunkError::CommandTooLarge {
+            offset: 5,
+            len: 65537
+        }
+    );
+}
+
+#[test]
 fn command_that_cannot_fit_a_slot_is_an_error() {
     let mut run = noise(500);
     run.push(0x03);
