@@ -820,7 +820,11 @@ fn noise_run(len: usize) -> Vec<u8> {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            (x % 251) as u8 + 4
+            // No `F` and no `T`, so no command starts with `FB` or `TB72`.
+            match (x % 251) as u8 + 4 {
+                b'F' | b'T' => b'G',
+                b => b,
+            }
         })
         .collect();
     // A box takes commands of at most 64 KiB: an ETX after every 1000 bytes.
