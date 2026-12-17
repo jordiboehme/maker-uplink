@@ -54,6 +54,7 @@ UPLINK_BOX_BIN=$PWD/build/core/uplink-box cargo test --test against_core   # in 
 - **Threads:** one uplink task calls `Core`. The USB task feeds the plotter behind `Driver::offer`. Entities read `snapshot()`.
 - **ML-KEM:** encapsulation stack use on Xtensa is unknown. Measure it in plan 3 and run pairing on a task with enough stack.
 - **lwIP:** the TCP receive window is at most 64 KiB (protocol.md Keepalive).
+- **Sockets:** the core caps connections at 4 only once their intro is accepted. A connection that has not sent its intro yet is not capped by the core (it is closed after 30 s). The hub caps the sockets it accepts, so many silent sockets cannot use up the memory.
 - **Store:** `Persisted` has no serialized form in the core. The NVS `Store` must store every field: the keys, the hold, and the run with its `size` and `chunks` (or default them on load) and the reset mark fields. A missing or damaged record loads as empty. The host box's file store (`uplink_box.cpp`) is a model. Plan 3 also writes with wear in mind. The core saves only when the stored state changes.
 - **Memory during a run:** allocations on the box should be nothrow and done once (the `ChunkReader` and its command buffer), so that a low heap fails the run with `box_error` and does not abort. This is still open.
 - **Still open for plan 3:** the `Store` on NVS with wear in mind; `Press` timing (5 s, 15 s) from GPIO0; the real updater behind the `update` gate.

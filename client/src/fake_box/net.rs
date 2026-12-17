@@ -122,6 +122,7 @@ pub(crate) struct Shared {
     next_id: AtomicU64,
     threads: Mutex<Vec<JoinHandle<()>>>,
     idle_close: Duration,
+    handshake_start: Duration,
     slot_bytes: usize,
 }
 
@@ -131,7 +132,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    pub(crate) fn new(machine: Machine, idle_close: Duration, slot_bytes: usize) -> Self {
+    pub(crate) fn new(
+        machine: Machine,
+        idle_close: Duration,
+        handshake_start: Duration,
+        slot_bytes: usize,
+    ) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 machine,
@@ -144,6 +150,7 @@ impl Shared {
             next_id: AtomicU64::new(1),
             threads: Mutex::new(Vec::new()),
             idle_close,
+            handshake_start,
             slot_bytes,
         }
     }
@@ -278,9 +285,22 @@ fn serve(shared: &Shared, id: ConnId, mut stream: TcpStream) {
     };
     drop(psk);
     let mut buf = Zeroizing::new(vec![0u8; MAX_MESSAGE]);
+    // The whole first handshake message must come soon after the intro. A
+    // connection in the handshake holds one of the 4 places. The fake times
+    // each read, so an app that drips the message byte by byte can take
+    // longer; the real box counts from the intro.
+    if stream
+        .set_read_timeout(Some(shared.handshake_start.min(shared.idle_close)))
+        .is_err()
+    {
+        return;
+    }
     let Ok(msg1) = read_frame(&mut stream) else {
         return;
     };
+    if stream.set_read_timeout(Some(shared.idle_close)).is_err() {
+        return;
+    }
     // A wrong PSK fails here: close.
     if hs.read_message(&msg1, &mut buf).is_err() {
         return;

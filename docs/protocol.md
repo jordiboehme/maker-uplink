@@ -61,6 +61,8 @@ On any status but 0 the box closes the connection. With status 1 the app can rea
 
 When more than one status fits, the box checks in this order and answers the first that fits: no common version (1), more than 4 connections (4), pairing window closed (3), another pairing connection is open (4), unknown key (2). A refused connection does not count toward the 4.
 
+After status 0 the app sends the first handshake message at once. When the whole message has not come 5 s after the intro, the box closes the connection. A connection in the handshake counts toward the 4, so this keeps someone who knows a key id from holding the places for long (see the residual risks under Pairing).
+
 The box closes the connection without an answer when the app intro is not valid: the magic is not `MKUP`, n is 0 or above 8, or the versions are not strictly ascending (each one higher than the one before, so no version twice).
 
 Vectors: `docs/vectors/intro.json`.
@@ -122,7 +124,7 @@ The box ends the connection when it cannot read a JSON frame: it is not JSON, it
 
 ## Keepalive
 
-The app sends a request at least every 10 s. When it has nothing else to send, it sends `state`. The box closes a connection after 30 s without a frame from the app. The 30 s start when the connection opens. The app intro and every whole frame start them again. A part of a frame does not; this is a rule of the box, the fake box in the client crate does not have it. The app treats a connection as dead after 30 s without a frame from the box. While the app writes a chunk, the box sends nothing until it has read all of it, and the app cannot send `state` in the middle of the data frames. So the app counts the 30 s from the later of the last frame from the box and the moment its last data frame went out. Other writes (a keepalive `state`, for example) do not count, because a short write goes into the socket buffer even when the box is gone. Both sides keep their TCP buffers small, at most 64 KiB: the app its send buffer, the box its receive window. Otherwise many data frames can still wait in a buffer when the app's last write ends, and on a slow link the box needs more than 30 s to read them. `state` works on every connection, also on a pairing connection.
+The app sends a request at least every 10 s. When it has nothing else to send, it sends `state`. The box closes a connection after 30 s without a frame from the app. The 30 s start when the connection opens. The app intro and every whole frame start them again. Between the intro and the first handshake message the limit is 5 s, not 30 s (see Intro). A part of a frame does not; this is a rule of the box, the fake box in the client crate does not have it. The app treats a connection as dead after 30 s without a frame from the box. While the app writes a chunk, the box sends nothing until it has read all of it, and the app cannot send `state` in the middle of the data frames. So the app counts the 30 s from the later of the last frame from the box and the moment its last data frame went out. Other writes (a keepalive `state`, for example) do not count, because a short write goes into the socket buffer even when the box is gone. Both sides keep their TCP buffers small, at most 64 KiB: the app its send buffer, the box its receive window. Otherwise many data frames can still wait in a buffer when the app's last write ends, and on a slow link the box needs more than 30 s to read them. `state` works on every connection, also on a pairing connection.
 
 The box keeps at most 256 KiB of messages waiting for one app. When a message would go past that, the box closes that connection: the app does not read what the box sends. This is a rule of the box. The fake box in the client crate does not have it.
 
@@ -296,6 +298,7 @@ Vector: `docs/vectors/pairing.json`. It has fixed seeds, so every implementation
 1. An attacker who is active on the network during the 2-minute window can still step in. Only a pairing code on a screen would close that. That is an idea for later.
 2. Normal sessions get forward secrecy from X25519 only. Someone who records them and later steals the key from the box or the app could read them once X25519 falls.
 3. The C code of mlkem-native on the ESP32-S3 (Xtensa) assumes constant-time 32-bit multiplication. This is not proven for that core. The box only encapsulates, once per pairing, so the exposure is small.
+4. The key id travels in plain text in the intro. Someone on the network who saw it can open connections with it. They get no further than the handshake, but each one holds one of the 4 places for up to 5 s, and they can do it again and again. So they can keep apps away from the box, but they cannot read or send anything.
 
 ## Holding
 

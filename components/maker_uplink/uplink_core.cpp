@@ -546,7 +546,12 @@ void Core::on_machine_disconnected(uint64_t now_ms) {
 
 void Core::tick(uint64_t now_ms) {
   for (const auto &s : sessions_) {
-    if (!s->closed() && now_ms >= s->last_frame_ms() && now_ms - s->last_frame_ms() >= kIdleCloseMs) s->close();
+    if (s->closed() || now_ms < s->last_frame_ms()) continue;
+    const uint64_t quiet = now_ms - s->last_frame_ms();
+    // In the handshake, last_frame_ms is when the intro was accepted: the
+    // next whole frame ends the handshake one way or the other.
+    const uint64_t limit = s->phase() == Session::Phase::Handshake ? kHandshakeStartMs : kIdleCloseMs;
+    if (quiet >= limit) s->close();
   }
   release_closed();
   expire_pairing(now_ms);

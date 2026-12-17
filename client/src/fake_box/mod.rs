@@ -77,6 +77,10 @@ pub struct FakeBoxConfig {
     /// The box closes a connection after this long without a frame from the
     /// app. 30 s like the real box; shorter for tests.
     pub idle_close: Duration,
+    /// After the intro was accepted, the app must send the whole first
+    /// handshake message within this time, or the box closes the connection.
+    /// 5 s like the real box; shorter for tests.
+    pub handshake_start: Duration,
     /// Another app may take the box with `hold` and `take_over` when the
     /// holder had no connection holding it for this long and no run is
     /// active. 30 minutes like the real box; shorter for tests. A hold never
@@ -96,6 +100,7 @@ impl Default for FakeBoxConfig {
             keys: Vec::new(),
             driver: "test",
             idle_close: Duration::from_secs(30),
+            handshake_start: Duration::from_secs(5),
             take_over_after: Duration::from_secs(30 * 60),
             addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         }
@@ -144,7 +149,12 @@ impl FakeBox {
         let listener = bind_small_window(cfg.addr)?;
         let addr = listener.local_addr()?;
         let machine = Machine::new(&cfg, Instant::now());
-        let shared = Arc::new(Shared::new(machine, cfg.idle_close, cfg.slot_bytes));
+        let shared = Arc::new(Shared::new(
+            machine,
+            cfg.idle_close,
+            cfg.handshake_start,
+            cfg.slot_bytes,
+        ));
 
         let listener = {
             let shared = shared.clone();

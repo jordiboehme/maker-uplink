@@ -396,6 +396,41 @@ TEST_CASE("drop_mid_handshake_frees_the_slot") {
   CHECK(fifth.open());
 }
 
+TEST_CASE("handshake_must_start_within_5_s") {
+  // Four connections send a known key id in the intro, then nothing (or only
+  // a part of the first handshake message). They hold all 4 places for 5 s,
+  // not for 30 s.
+  TestBox box({test_key(1), test_key(2), test_key(3), test_key(4), test_key(5)});
+  std::vector<std::unique_ptr<TestApp>> stalled;
+  for (uint8_t n = 1; n <= 4; n++) {
+    stalled.push_back(TestApp::bare(box));
+    stalled.back()->send_raw(intro({1}, n));
+    uint8_t buf[64];
+    REQUIRE(box.core().take_output(stalled.back()->id(), buf, sizeof(buf)) == 8);  // status 0
+  }
+  const uint8_t half[] = {0x00, 0x30, 0x01, 0x02, 0x03};
+  stalled[3]->send_raw(half);  // a part of a frame does not count
+  CHECK(box.core().snapshot().connections == 4);
+  {
+    TestApp refused(box, test_key(5));
+    CHECK(refused.intro_status() == 4);
+  }
+  box.advance(4999);
+  CHECK(box.core().snapshot().connections == 4);
+  for (const auto &s : stalled) CHECK(!s->closed());
+  box.advance(1);
+  for (const auto &s : stalled) CHECK(s->closed());
+  CHECK(box.core().snapshot().connections == 0);
+  // The places are free again.
+  stalled.clear();
+  TestApp fifth(box, test_key(5));
+  CHECK(fifth.intro_status() == 0);
+  CHECK(fifth.open());
+  // An open connection keeps the 30 s rule.
+  box.advance(10000);
+  CHECK(!fifth.closed());
+}
+
 TEST_CASE("state_pushes_go_to_every_connection_incl_pairing") {
   TestBox box;
   box.core().on_press(Press::Long, box.now());

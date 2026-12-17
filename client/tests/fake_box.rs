@@ -1789,3 +1789,51 @@ fn empty_holder_id_gets_bad_request() {
         .unwrap_err();
     assert_eq!(code(err), ErrorCode::BadRequest);
 }
+
+#[test]
+fn handshake_must_start_soon_after_the_intro() {
+    // A connection that sends a known key id and then nothing holds one of
+    // the 4 places only until the handshake time runs out (5 s on a real
+    // box), not for the 30 s idle time.
+    use std::io::{Read, Write};
+    let fb = FakeBox::start(FakeBoxConfig {
+        handshake_start: Duration::from_millis(300),
+        ..config()
+    })
+    .unwrap();
+    let intro = [b"MKUP".as_slice(), &[1, 1], &KEY_ID].concat();
+    let mut stalled = Vec::new();
+    for _ in 0..4 {
+        let mut raw = std::net::TcpStream::connect(fb.addr()).unwrap();
+        raw.write_all(&intro).unwrap();
+        let mut answer = [0u8; 8];
+        raw.read_exact(&mut answer).unwrap();
+        assert_eq!(answer[4], 0, "status ok");
+        stalled.push(raw);
+    }
+    // All 4 places are taken now.
+    assert_eq!(
+        Connection::open(fb.addr(), &Credentials::Key(paired(KEY_ID, KEY)), T).unwrap_err(),
+        ClientError::Refused(IntroStatus::Busy)
+    );
+    // The box closes them when the time ran out, long before the idle time.
+    let started = Instant::now();
+    for raw in &mut stalled {
+        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut rest = Vec::new();
+        let closed = match raw.read_to_end(&mut rest) {
+            Ok(_) => true,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+        };
+        assert!(closed, "the box kept the connection open");
+        assert!(rest.is_empty());
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The places are free again.
+    assert!(wait_until(T, || {
+        Connection::open(fb.addr(), &Credentials::Key(paired(KEY_ID, KEY)), T).is_ok()
+    }));
+}

@@ -35,6 +35,11 @@ constexpr size_t kMaxQueuedOutputBytes = 256 * 1024;
 // app (the intro counts as one).
 constexpr uint64_t kIdleCloseMs = 30000;
 
+// After the intro was accepted, the app has this long to send the whole first
+// handshake message. Connections in the handshake count toward the 4, so
+// anyone who saw a key id could otherwise hold every place for 30 s.
+constexpr uint64_t kHandshakeStartMs = 5000;
+
 // Decides when a state push goes to one connection. A change of bytes_sent
 // alone goes out at most every 250 ms (4 times a second). Any other change goes
 // out at once and carries the newest bytes_sent.

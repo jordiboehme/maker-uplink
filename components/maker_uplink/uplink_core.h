@@ -16,7 +16,9 @@
 // take_output once more, closes the socket and calls on_disconnect. A socket
 // that the peer closed also ends with on_disconnect. tick runs often (every
 // few milliseconds while a run streams, at least every second otherwise): it
-// closes idle connections and sends held-back state pushes.
+// closes idle connections and those whose handshake did not come within 5 s,
+// and sends held-back state pushes. The core caps connections only once their
+// intro is accepted: the hub caps the sockets it accepts.
 //
 // MEMORY: sessions live on the heap. Each admitted connection has a 64 KiB
 // frame buffer, a receive buffer of up to one frame (64 KiB), a send plaintext
