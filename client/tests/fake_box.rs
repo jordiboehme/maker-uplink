@@ -2051,3 +2051,54 @@ fn started_run_ids_before_a_restart_are_forgotten_except_the_one_in_flash() {
     assert_eq!(code(upload(&conn, "r2", &p).unwrap_err()), ErrorCode::State);
     upload(&conn, "r1", &p).unwrap();
 }
+
+#[test]
+fn release_without_job_id_is_a_bad_request() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    hold(&conn, "h1", "Desk").unwrap();
+    let no_job = obj(json!({"type": "release", "holder_id": "h1"}));
+    assert_eq!(
+        code(conn.request_json(no_job, T).unwrap_err()),
+        ErrorCode::BadRequest
+    );
+    // The hold is still there.
+    assert!(fb.state().holder.is_some());
+    let full = obj(json!({"type": "release", "job_id": "j1", "holder_id": "h1"}));
+    conn.request_json(full, T).unwrap();
+    assert!(fb.state().holder.is_none());
+}
+
+#[test]
+fn take_over_that_is_not_a_bool_is_a_bad_request() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let with = |v: Value| {
+        obj(json!({"type": "hold", "job_id": "j1", "job_name": "Cards",
+                   "holder_id": "h1", "holder_name": "Desk", "take_over": v}))
+    };
+    for bad in [json!("yes"), json!(1), json!([true])] {
+        assert_eq!(
+            code(conn.request_json(with(bad.clone()), T).unwrap_err()),
+            ErrorCode::BadRequest,
+            "{bad}"
+        );
+    }
+    assert!(fb.state().holder.is_none());
+    // null is the same as a missing take_over.
+    conn.request_json(with(Value::Null), T).unwrap();
+    assert!(fb.state().holder.is_some());
+}
+
+#[test]
+fn holder_is_away_after_a_power_cycle() {
+    let fb = FakeBox::start(take_over_config(Duration::from_secs(3600))).unwrap();
+    let conn = open(&fb);
+    hold(&conn, "h1", "Desk").unwrap();
+    fb.power_cycle();
+    // No connection holds the box after the restart: away_s counts.
+    let other = open_other(&fb);
+    assert!(wait_until(T, || {
+        busy_away(hold(&other, "h2", "Laptop").unwrap_err()).is_some()
+    }));
+}

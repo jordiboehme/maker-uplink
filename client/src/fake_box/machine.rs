@@ -398,8 +398,14 @@ impl Machine {
     /// The short press.
     pub(crate) fn press(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
-        if let Some(pending) = self.pending_pair.take() {
-            self.confirm_pairing(pending, &mut out);
+        // A pair whose connection is gone waits for nothing: the press goes
+        // on to the next thing.
+        let confirmed = match self.pending_pair.take() {
+            Some(pending) => self.confirm_pairing(pending, &mut out),
+            None => false,
+        };
+        if confirmed {
+            // The press confirmed a pairing and does nothing else.
         } else if matches!(self.state, State::Running | State::Stalled) {
             self.set_state(State::Paused, &mut out);
         } else if let Some(wait_id) = self.waiting.as_ref().and_then(|w| w.wait_id.clone()) {
@@ -724,19 +730,21 @@ impl Machine {
         Value::Object(ok(req))
     }
 
-    fn confirm_pairing(&mut self, pending: PendingPair, out: &mut Vec<Out>) {
+    /// Confirm the pair that waits. False when its connection is gone, so
+    /// the press goes on.
+    fn confirm_pairing(&mut self, pending: PendingPair, out: &mut Vec<Out>) -> bool {
         let conn = pending.conn;
         let Some(h) = self.conns.get(&conn).and_then(|c| c.handshake_hash) else {
-            return;
+            return false;
         };
         if self.keys.len() >= MAX_KEYS {
             self.last_to(conn, json!({"type": "pair_failed", "reason": "full"}), out);
-            return;
+            return true;
         }
         let seed = Zeroizing::new(random::<32>());
         let Ok((mut ct, ss)) = kem::encapsulate(&pending.ek, *seed) else {
             // The key was checked with the request.
-            return;
+            return true;
         };
         let ss = Zeroizing::new(ss);
         let box_random = random::<32>();
@@ -764,6 +772,7 @@ impl Machine {
             out,
         );
         self.close_pairing(out);
+        true
     }
 
     /// Send the last message of a connection, then close it.
@@ -847,7 +856,12 @@ impl Machine {
         if holder_id.is_empty() {
             return error(req, "bad_request", "The holder_id is empty.");
         }
-        let take_over = msg.get("take_over").and_then(Value::as_bool) == Some(true);
+        // take_over is optional (null is the same), else a bool.
+        let take_over = match msg.get("take_over") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return error(req, "bad_request", "take_over must be true or false."),
+        };
         self.track_away(now);
         if self
             .holder
@@ -878,8 +892,11 @@ impl Machine {
     }
 
     fn release(&mut self, req: u64, msg: &Value) -> Value {
-        let Some(holder_id) = str_field(msg, "holder_id").filter(|h| !h.is_empty()) else {
-            return error(req, "bad_request", "Release needs holder_id.");
+        let (Some(_job_id), Some(holder_id)) = (
+            str_field(msg, "job_id"),
+            str_field(msg, "holder_id").filter(|h| !h.is_empty()),
+        ) else {
+            return error(req, "bad_request", "Release needs job_id and holder_id.");
         };
         match &self.holder {
             Some(h) if h.holder_id != holder_id => {
@@ -1673,5 +1690,55 @@ mod tests {
         }
         let msg = json!({"type": "state", "req": 7, "run_id": 5, "actions": [1, 2]});
         assert_eq!(answer(&m.handle(1, &msg, None, t0))["type"], "ok");
+    }
+    #[test]
+    fn press_goes_on_when_the_waiting_pair_is_gone() {
+        // A pair waits, but its connection is gone before the press. The
+        // press is not used up: it pauses the running run, as the core does.
+        let t0 = Instant::now();
+        let mut m = connected_machine(t0);
+        m.set_speed(0);
+        let run: Vec<u8> = (0..40)
+            .flat_map(|i| format!("M{i},{i}\x03").into_bytes())
+            .collect();
+        let p = prepare_run(&run, Framing::Gpgl, 8 << 20, 2 << 20).unwrap();
+        let c = &p.chunks[0];
+        m.handle(
+            1,
+            &json!({"type": "hold", "req": 1, "job_id": "j", "job_name": "J",
+                    "holder_id": "h", "holder_name": "H"}),
+            None,
+            t0,
+        );
+        m.handle(
+            1,
+            &json!({"type": "upload", "req": 2, "run_id": "r", "name": "R", "kind": "stream",
+                    "size": p.size, "sha256": hex(&p.sha256), "chunks": p.chunks.len()}),
+            None,
+            t0,
+        );
+        m.handle(
+            1,
+            &json!({"type": "chunk", "req": 3, "run_id": "r", "index": 0,
+                    "size": c.raw.len(), "packed_size": c.packed.len(), "sha256": hex(&c.sha256)}),
+            Some(ChunkData::Bytes(c.packed.clone())),
+            t0,
+        );
+        m.handle(
+            1,
+            &json!({"type": "start", "req": 4, "run_id": "r"}),
+            None,
+            t0,
+        );
+        assert_eq!(m.state, State::Running);
+        // The pair of a connection that is not there any more.
+        m.pending_pair = Some(PendingPair {
+            conn: 99,
+            app_name: "Gone".into(),
+            ek: Vec::new(),
+        });
+        m.press();
+        assert!(m.pending_pair.is_none());
+        assert_eq!(m.state, State::Paused);
     }
 }
