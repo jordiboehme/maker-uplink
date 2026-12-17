@@ -229,8 +229,10 @@ Outcome RunMachine::chunk_end(ConnId conn, const ParsedRequest &p, uint64_t now_
       drop("chunk_check");
     } else {
       // The chunk being fed (it was checked) finishes; then the run fails.
+      // It fails here only when the plotter already accepted every byte it
+      // was given. Else feed() ends it once it did.
       failing_ = true;
-      if (feeding() == nullptr) end(BoxState::Failed, "chunk_check", now_ms);
+      if (failing_done(now_ms)) end(BoxState::Failed, "chunk_check", now_ms);
     }
     return Outcome::fail(ErrorCode::ChunkCheck, "The chunk did not pass the check. Nothing of it was sent.");
   }
@@ -438,11 +440,9 @@ void RunMachine::feed(uint64_t now_ms) {
     if (state_ != BoxState::Running) break;
     Filled *slot = feeding();
     if (slot == nullptr) {
-      if (failing_) {
-        // The chunk boundary before the chunk that failed its check.
-        end(BoxState::Failed, "chunk_check", now_ms);
-        return;
-      }
+      // The chunk boundary before a chunk that failed its check: nothing
+      // more is offered. The run fails below, once the plotter accepted it all.
+      if (failing_) break;
       // With chunks missing the run waits for the next one. Else it waits
       // for the plotter to accept the rest (below).
       if (next_ < chunks_) state_ = BoxState::Stalled;
@@ -471,8 +471,22 @@ void RunMachine::feed(uint64_t now_ms) {
     queued_--;
     want_next();
   }
+  // A chunk failed its check: the run ends when the chunk before it is
+  // written. In running, stalled, and paused with no command left of a
+  // checked chunk.
+  if (failing_done(now_ms)) {
+    end(BoxState::Failed, "chunk_check", now_ms);
+    return;
+  }
   // The plotter accepted the last command.
   if (state_ == BoxState::Running && queued_ == 0 && next_ >= chunks_) state_ = BoxState::Sent;
+}
+
+bool RunMachine::failing_done(uint64_t now_ms) {
+  if (!failing_ || command_sent_ < command_.size() || feeding() != nullptr) return false;
+  // Every offered byte is accepted (written to the machine).
+  bytes_sent_ = driver_.accepted(now_ms);
+  return bytes_sent_ >= offered_;
 }
 
 void RunMachine::end(BoxState state, std::optional<std::string> reason, uint64_t now_ms) {

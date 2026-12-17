@@ -30,7 +30,8 @@ class TestDriver : public Driver {
   bool write_failed() const override { return failed_; }
   // True 500 ms after the last byte went, or when nothing is on its way.
   bool machine_idle(uint64_t now_ms) override;
-  // Ends the run and clears a failed write.
+  // Ends the run and clears a failed write. The model keeps total() and
+  // sha256() of what it took; a real driver drops bytes not yet written.
   void end_run() override;
 
   // The next write (and every one after it) fails, until end_run().

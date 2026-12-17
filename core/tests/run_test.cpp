@@ -255,13 +255,52 @@ TEST_CASE("chunk_check_after_start_fails_at_boundary_after_current_chunk") {
   CHECK(f.box.driver.offers() == offers);
 }
 
-TEST_CASE("chunk_check_while_stalled_fails_at_once") {
+TEST_CASE("chunk_check_failure_waits_until_the_plotter_accepted_the_chunk") {
+  // A slow plotter: chunk 1 sits in its buffer for more than a second. The
+  // run fails only when the plotter accepted every byte it was given, so
+  // end_run drops nothing of the chunk being sent.
+  Fixture f(2000);
+  const TestRun run = make_run("r1", 4, 3000);
+  load(*f.app, run);
+  check_ok(f.app->request(run_req("start", "r1")));
+  // Want 2 comes when chunk 0 is accepted. Chunk 1 is offered by then.
+  REQUIRE(f.box.advance_until([&] { return wants(f.app->pushes()) == std::vector<uint32_t>{2}; }));
+  REQUIRE(f.box.driver.total() == run.first(2).size());
+  REQUIRE(f.view().bytes_sent < run.first(2).size());
+  check_code(f.app->send_chunk(run.chunk_json(2, -1, hex(sha_of(run.raw[0]))), run.frames(2)), "chunk_check");
+  // Everything of chunk 1 was offered, so the run waits as stalled. It does
+  // not fail yet: the plotter still has bytes of chunk 1 in its buffer.
+  CHECK(f.state() == BoxState::Stalled);
+  CHECK(!f.view().chunk_next);
+
+  bool failed_early = false;
+  REQUIRE(f.box.advance_until([&] {
+    if (f.state() != BoxState::Failed) return false;
+    failed_early = f.view().bytes_sent != run.first(2).size();
+    return true;
+  }));
+  CHECK(!failed_early);
+  CHECK(f.view().reason == "chunk_check");
+  CHECK(f.view().bytes_sent == run.first(2).size());
+  CHECK(f.box.driver.accepted(f.box.now()) == f.box.driver.total());
+  CHECK(f.box.driver.total() == run.first(2).size());
+  CHECK(f.box.driver.sha256() == sha_of(run.first(2)));  // chunks 0 and 1, nothing of chunk 2
+  const uint64_t offers = f.box.driver.offers();
+  f.box.advance(1000);
+  CHECK(f.box.driver.offers() == offers);
+}
+
+TEST_CASE("chunk_check_while_stalled_fails_once_the_plotter_accepted_all") {
   Fixture f;
   const TestRun run = make_run("r1", 3, 20000);
   load(*f.app, run);
   check_ok(f.app->request(run_req("start", "r1")));
   REQUIRE(f.box.advance_until([&] { return f.state() == BoxState::Stalled; }));
+  // Let the plotter take the rest of its buffer.
+  REQUIRE(f.box.advance_until([&] { return f.view().bytes_sent == run.first(2).size(); }));
+  CHECK(f.state() == BoxState::Stalled);
   check_code(f.app->send_chunk(run.chunk_json(2, -1, hex(sha_of(run.raw[0]))), run.frames(2)), "chunk_check");
+  // Nothing is left to write: it fails at once.
   CHECK(f.state() == BoxState::Failed);
   CHECK(f.view().reason == "chunk_check");
   CHECK(f.box.driver.total() == run.first(2).size());

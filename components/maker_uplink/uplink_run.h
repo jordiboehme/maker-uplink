@@ -125,6 +125,10 @@ class RunMachine {
   void feed(uint64_t now_ms);
   // The slot whose commands are being given to the driver, if any.
   Filled *feeding();
+  // A chunk failed its check after the start, nothing of a checked chunk is
+  // left to offer, and the driver accepted every byte it took. The run may
+  // fail now without dropping a byte of the chunk before the bad one.
+  bool failing_done(uint64_t now_ms);
   // A started run ends: done, failed or stopped. Nothing more is sent.
   void end(BoxState state, std::optional<std::string> reason, uint64_t now_ms);
   // A run that was not started is dropped: idle (or no_machine) with reason.
