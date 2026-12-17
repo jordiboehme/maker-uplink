@@ -43,7 +43,8 @@ Config test_config() {
   return c;
 }
 
-TestBox::TestBox(std::vector<StoredKey> keys, std::optional<StoredHold> hold, uint64_t start_ms) : now_(start_ms) {
+TestBox::TestBox(std::vector<StoredKey> keys, std::optional<StoredHold> hold, uint64_t start_ms, size_t slot_bytes)
+    : slots(slot_bytes), now_(start_ms) {
   store.data.keys = std::move(keys);
   store.data.hold = std::move(hold);
   core_ = std::make_unique<Core>(test_config(), driver, store, random, slots, now_);

@@ -114,7 +114,7 @@ void Core::opened(Session &s, uint64_t now_ms) {
   h.firmware = config_.firmware;
   h.board = config_.board;
   h.slots = 2;
-  h.slot_bytes = config_.slot_bytes;
+  h.slot_bytes = runs_.slot_bytes();  // the limit the box enforces
   h.chunk_max_bytes = config_.chunk_max_bytes;
   h.driver_name = driver_.name();
   h.machine_connected = machine_.has_value();

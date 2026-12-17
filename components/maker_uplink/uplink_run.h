@@ -59,6 +59,9 @@ class RunMachine {
   void restore(const std::optional<StoredRun> &stored);
 
   BoxState state() const { return state_; }
+  // What one slot holds: the smaller of the Config's slot_bytes and the slot
+  // memory. hello sends this one.
+  size_t slot_bytes() const { return slot_bytes_; }
   // loaded, running, stalled, paused or sent.
   bool active() const;
   void fill(StateView &view) const;

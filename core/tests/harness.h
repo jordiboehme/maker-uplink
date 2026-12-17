@@ -60,7 +60,8 @@ core::Config test_config();
 class TestBox {
  public:
   explicit TestBox(std::vector<core::StoredKey> keys = {test_key(1), test_key(2), test_key(3)},
-                   std::optional<core::StoredHold> hold = std::nullopt, uint64_t start_ms = 1000);
+                   std::optional<core::StoredHold> hold = std::nullopt, uint64_t start_ms = 1000,
+                   size_t slot_bytes = 2097152);
 
   core::Core &core() { return *core_; }
   uint64_t now() const { return now_; }
@@ -87,7 +88,7 @@ class TestBox {
   MemStore store;
   core::TestDriver driver{1000000};
   CountingRandom random;
-  HeapSlots slots{2097152};
+  HeapSlots slots;
 
  private:
   uint64_t now_;

@@ -85,6 +85,15 @@ TEST_CASE("keyed_connect_gets_hello_with_limits_kems_driver_machine_state") {
   CHECK(pushes[0]["state"] == "no_machine");
 }
 
+TEST_CASE("hello_gives_the_slot_bytes_the_box_enforces") {
+  // The slot memory is smaller than the Config's slot_bytes: the box takes
+  // chunks of at most the smaller size, so hello says that one.
+  TestBox box({test_key(1)}, std::nullopt, 1000, 65536);
+  TestApp app(box, test_key(1));
+  REQUIRE(app.open());
+  CHECK(app.hello()["limits"]["slot_bytes"] == 65536);
+}
+
 TEST_CASE("unknown_key_gets_status_2_and_close") {
   TestBox box;
   TestApp app(box, test_key(9));
