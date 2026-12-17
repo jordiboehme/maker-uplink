@@ -214,7 +214,8 @@ impl FakeBox {
     }
 
     /// The 15 s press: forget every key and close every keyed connection.
-    /// A pairing connection stays open.
+    /// The pairing window closes, and every pairing connection with it (a
+    /// pair that waits gets `pair_failed` with `closed` first).
     pub fn wipe_keys(&self) {
         self.shared.with(|inner| {
             let outs = inner.machine.wipe_keys();

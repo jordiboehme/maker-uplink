@@ -298,16 +298,17 @@ void Core::on_pair(Session &s, const ParsedRequest &p, uint64_t now_ms) {
     answer_error(s, *p.req, ErrorCode::Kem, "The ML-KEM-1024 key is not valid.");
     return;
   }
-  expire_pairing(now_ms);
+  expire_pairing(now_ms, &s);
   if (pairing_.pending) {
     answer_error(s, *p.req, ErrorCode::State, "A pairing already waits for the button.");
     return;
   }
   answer_ok(s, *p.req);
+  // After pair_failed the pairing connection closes.
   if (persisted_.keys.size() >= Persisted::kMaxKeys) {
-    s.push(encode_pair_failed("full"));
+    s.send_last(encode_pair_failed("full"));
   } else if (!pairing_.window_open(now_ms)) {
-    s.push(encode_pair_failed("closed"));
+    s.send_last(encode_pair_failed("closed"));
   } else {
     pairing_.pending = Pairing::Pending{s.id(), p.app_name, std::move(ek)};
     s.push(encode_pair_wait());
@@ -471,7 +472,7 @@ bool Core::confirm_pair() {
   // A pair whose connection is gone waits for nothing: the press goes on.
   if (s == nullptr || !s->open()) return false;
   if (persisted_.keys.size() >= Persisted::kMaxKeys) {
-    s->push(encode_pair_failed("full"));
+    s->send_last(encode_pair_failed("full"));
     return true;
   }
   std::array<uint8_t, 32> h = s->handshake_hash();
@@ -489,7 +490,9 @@ bool Core::confirm_pair() {
   sodium_memzero(key.key.data(), key.key.size());
   save();
   pairing_.close_window();
-  s->push(paired);
+  // paired is the last message of the pairing connection.
+  s->send_last(paired);
+  close_pairing_connections();
   return true;
 }
 
@@ -505,29 +508,44 @@ bool Core::button_event(uint64_t now_ms) {
 
 void Core::wipe_keys(uint64_t now_ms) {
   // A wipe takes access away (a lost laptop): no session with a removed key
-  // goes on. Pairing connections stay.
+  // goes on.
   for (const auto &s : sessions_) {
     if (s->admitted() && !s->pairing) s->close();
   }
   refresh_presence(now_ms);
-  // A pair sent before the wipe gets no key after it.
+  // A pair sent before the wipe gets no key after it. The window closes, and
+  // with it every pairing connection, after its pair_failed.
   pairing_.close_window();
   if (pairing_.pending) {
     Session *p = find(pairing_.pending->conn);
     pairing_.pending.reset();
-    if (p != nullptr) p->push(encode_pair_failed("closed"));
+    if (p != nullptr) p->send_last(encode_pair_failed("closed"));
   }
+  close_pairing_connections();
   if (persisted_.keys.empty()) return;
   for (StoredKey &k : persisted_.keys) sodium_memzero(k.key.data(), k.key.size());
   persisted_.keys.clear();
   save();
 }
 
-void Core::expire_pairing(uint64_t now_ms) {
+void Core::expire_pairing(uint64_t now_ms, const Session *keep) {
+  const bool was_set = pairing_.window_set();
   const std::optional<Pairing::Pending> expired = pairing_.expire(now_ms);
-  if (!expired) return;
-  Session *s = find(expired->conn);
-  if (s != nullptr) s->push(encode_pair_failed("timeout"));
+  if (expired) {
+    Session *s = find(expired->conn);
+    if (s == keep) {
+      if (s != nullptr) s->push(encode_pair_failed("timeout"));
+    } else if (s != nullptr) {
+      s->send_last(encode_pair_failed("timeout"));
+    }
+  }
+  if (was_set && !pairing_.window_set()) close_pairing_connections(keep);
+}
+
+void Core::close_pairing_connections(const Session *keep) {
+  for (const auto &s : sessions_) {
+    if (s->pairing && !s->closed() && s.get() != keep) s->close();
+  }
 }
 
 void Core::on_machine_connected(const MachineInfo &machine, uint64_t now_ms) {

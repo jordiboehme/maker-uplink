@@ -67,6 +67,9 @@ class TestBox {
   uint64_t now() const { return now_; }
   // Moves the clock on and ticks the core.
   void advance(uint64_t ms);
+  // Moves the clock on without a tick: the next call into the core is the
+  // first to see the new time.
+  void skip(uint64_t ms) { now_ += ms; }
   // Ticks every `step` ms until done() is true or `max_ms` passed. True when
   // done() became true.
   template <typename F>

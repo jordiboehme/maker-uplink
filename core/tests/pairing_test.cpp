@@ -256,6 +256,9 @@ TEST_CASE("window_closes_after_2_minutes_with_pair_failed_timeout") {
   REQUIRE(types(pushes) == std::vector<std::string>{"pair_failed"});
   CHECK(pushes[0]["reason"] == "timeout");
   CHECK(!box.core().snapshot().pairing_open);
+  // The window ended: the pairing connection closes after the pair_failed.
+  CHECK(app->closed());
+  CHECK(!app->garbled());
   // The press has nothing to confirm now.
   box.core().on_press(Press::Short, box.now());
   CHECK(app->pushes().empty());
@@ -271,6 +274,7 @@ TEST_CASE("press_after_the_window_ran_out_does_not_confirm") {
   const std::vector<JsonDocument> pushes = app->pushes();
   REQUIRE(types(pushes) == std::vector<std::string>{"pair_failed"});
   CHECK(pushes[0]["reason"] == "timeout");
+  CHECK(app->closed());
   CHECK(box.store.data.keys.empty());
 }
 
@@ -286,6 +290,7 @@ TEST_CASE("ninth_pairing_gets_pair_failed_full_at_once") {
   const std::vector<JsonDocument> pushes = app->pushes();
   REQUIRE(pushes.size() == 1);
   CHECK(pushes[0]["reason"] == "full");
+  CHECK(app->closed());
   // Nothing waits for the press.
   box.core().on_press(Press::Short, box.now());
   CHECK(app->pushes().empty());
@@ -294,20 +299,51 @@ TEST_CASE("ninth_pairing_gets_pair_failed_full_at_once") {
 }
 
 TEST_CASE("pair_after_window_closed_gets_pair_failed_closed") {
+  // The pair comes after the window ran out, before the tick that would see
+  // it.
   TestBox box({});
   box.core().on_press(Press::Long, box.now());
   auto app = TestApp::pairing(box);
   REQUIRE(app->open());
-  keep_alive(box, {app.get()}, kWindow);
-  CHECK(!box.core().snapshot().pairing_open);
+  keep_alive(box, {app.get()}, kWindow - 10000);
   app->pushes();
+  box.skip(10000);
   CHECK(app->request(pair_json(keygen(1)))["type"] == "ok");
+  CHECK(app->order().back() == "pair_failed");
   const std::vector<JsonDocument> pushes = app->pushes();
   REQUIRE(types(pushes) == std::vector<std::string>{"pair_failed"});
   CHECK(pushes[0]["reason"] == "closed");
+  CHECK(app->closed());
+  CHECK(!app->garbled());
   box.core().on_press(Press::Short, box.now());
   CHECK(app->pushes().empty());
   CHECK(box.store.data.keys.empty());
+}
+
+TEST_CASE("window_end_closes_a_pairing_connection_without_a_pair") {
+  TestBox box({});
+  box.core().on_press(Press::Long, box.now());
+  auto app = TestApp::pairing(box);
+  REQUIRE(app->open());
+  keep_alive(box, {app.get()}, kWindow - 1);
+  CHECK(!app->closed());
+  app->pushes();
+  box.advance(1);
+  CHECK(app->closed());
+  CHECK(app->pushes().empty());
+  CHECK(box.core().snapshot().connections == 0);
+  // A new pairing connection works in the next window.
+  app.reset();
+  box.core().on_press(Press::Long, box.now());
+  auto next = TestApp::pairing(box);
+  REQUIRE(next->open());
+  const AppKem kem = keygen(2);
+  CHECK(next->request(pair_json(kem))["type"] == "ok");
+  box.core().on_press(Press::Short, box.now());
+  const std::vector<JsonDocument> pushes = next->pushes();
+  REQUIRE(types(pushes) == std::vector<std::string>{"pair_wait", "paired"});
+  app_key(*next, kem, pushes[1]);
+  CHECK(box.store.data.keys.size() == 1);
 }
 
 TEST_CASE("window_closes_after_a_pairing_worked") {
@@ -316,12 +352,10 @@ TEST_CASE("window_closes_after_a_pairing_worked") {
   box.core().on_press(Press::Short, box.now());
   CHECK(types(app->pushes()) == std::vector<std::string>{"paired"});
   CHECK(!box.core().snapshot().pairing_open);
-
-  // A second pair on the same connection: the window is closed.
-  CHECK(app->request(pair_json(keygen(2)))["type"] == "ok");
-  const std::vector<JsonDocument> pushes = app->pushes();
-  REQUIRE(types(pushes) == std::vector<std::string>{"pair_failed"});
-  CHECK(pushes[0]["reason"] == "closed");
+  // The pairing connection closes after `paired` went out.
+  CHECK(app->closed());
+  CHECK(!app->garbled());
+  CHECK(box.core().snapshot().connections == 0);
 
   app->disconnect();
   auto late = TestApp::pairing(box);
@@ -381,10 +415,10 @@ TEST_CASE("wipe_closes_keyed_connections") {
   CHECK(b.closed());
   CHECK(a.pushes().empty());
   CHECK(!a.garbled());
-  // The pairing connection stays, and can still pair.
-  CHECK(!pairing->closed());
-  CHECK(pairing->request(R"({"type":"state"})")["type"] == "ok");
-  CHECK(box.core().snapshot().connections == 1);
+  // The pairing connection closes too: the window is closed.
+  CHECK(pairing->closed());
+  CHECK(!pairing->garbled());
+  CHECK(box.core().snapshot().connections == 0);
 }
 
 TEST_CASE("wipe_drops_waiting_pair_and_closes_window") {
@@ -396,13 +430,25 @@ TEST_CASE("wipe_drops_waiting_pair_and_closes_window") {
   REQUIRE(types(pushes) == std::vector<std::string>{"pair_failed"});
   CHECK(pushes[0]["reason"] == "closed");
   CHECK(!box.core().snapshot().pairing_open);
-  CHECK(!app->closed());
+  // The connection closes after the pair_failed.
+  CHECK(app->closed());
+  CHECK(!app->garbled());
   box.core().on_press(Press::Short, box.now());
   CHECK(app->pushes().empty());
   CHECK(box.store.data.keys.empty());
   CHECK(box.store.saves == 0);
   auto late = TestApp::pairing(box);
   CHECK(late->intro_status() == 3);
+  late.reset();
+  app.reset();
+  // The next window pairs as usual.
+  const AppKem kem = keygen(3);
+  auto next = waiting_pair(box, kem);
+  box.core().on_press(Press::Short, box.now());
+  const std::vector<JsonDocument> after = next->pushes();
+  REQUIRE(types(after) == std::vector<std::string>{"paired"});
+  app_key(*next, kem, after[0]);
+  CHECK(box.store.data.keys.size() == 1);
 }
 
 TEST_CASE("unpair_closes_every_connection_with_that_key") {

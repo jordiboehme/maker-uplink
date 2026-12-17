@@ -128,6 +128,16 @@ void Session::flush_held() {
   for (const std::string &json : held) send_json(json);
 }
 
+void Session::send_last(std::string_view json) {
+  if (open()) {
+    data_frames_left = 0;
+    pending_chunk.reset();
+    flush_held();
+    send_json(json);
+  }
+  close();
+}
+
 std::array<uint8_t, 32> Session::handshake_hash() const {
   return noise_ ? noise_->handshake_hash() : std::array<uint8_t, 32>{};
 }

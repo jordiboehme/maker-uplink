@@ -907,8 +907,102 @@ fn wipe_closes_keyed_connections() {
         other.request(Request::State, T).unwrap_err(),
         ClientError::Disconnected
     );
-    // The pairing connection stays open.
-    pairing.request(Request::State, T).unwrap();
+    // The window closed, so the pairing connection closes too.
+    assert!(closed_soon(&pairing));
+    // A new window pairs as usual.
+    fb.open_pairing();
+    pair_with_press(&fb, "Next app").unwrap();
+    assert_eq!(fb.keys().len(), 1);
+}
+
+/// The box closed this connection (within the test timeout).
+fn closed_soon(conn: &Connection) -> bool {
+    wait_until(T, || {
+        matches!(
+            conn.request(Request::State, Duration::from_secs(1)),
+            Err(ClientError::Disconnected)
+        )
+    })
+}
+
+/// The next pairing push on this connection.
+fn next_pair_push(conn: &Connection) -> Option<BoxMsg> {
+    while let Ok(msg) = conn.pushes().recv_timeout(T) {
+        if matches!(msg, BoxMsg::Paired(_) | BoxMsg::PairFailed { .. }) {
+            return Some(msg);
+        }
+    }
+    None
+}
+
+fn send_pair(conn: &Connection, seed: u8) {
+    let (ek, _) = kem::keygen([seed; 64]);
+    conn.request(
+        Request::Pair {
+            app_name: "Test app".into(),
+            kem: kem::KEM_NAME.into(),
+            ek,
+        },
+        T,
+    )
+    .unwrap();
+}
+
+#[test]
+fn pairing_connection_closes_after_paired() {
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    fb.open_pairing();
+    let (conn, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    send_pair(&conn, 5);
+    assert!(fb.wait_pair_pending(T));
+    fb.press();
+    assert!(matches!(next_pair_push(&conn), Some(BoxMsg::Paired(_))));
+    assert!(closed_soon(&conn));
+    assert_eq!(fb.keys().len(), 1);
+}
+
+#[test]
+fn pairing_connection_closes_after_pair_failed_full() {
+    let keys = (1..=8u8).map(|i| paired([i; 16], [i; 32])).collect();
+    let fb = FakeBox::start(FakeBoxConfig {
+        keys,
+        ..FakeBoxConfig::default()
+    })
+    .unwrap();
+    fb.open_pairing();
+    let (conn, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    send_pair(&conn, 5);
+    assert!(matches!(
+        next_pair_push(&conn),
+        Some(BoxMsg::PairFailed {
+            reason: PairFailReason::Full
+        })
+    ));
+    assert!(closed_soon(&conn));
+}
+
+#[test]
+fn window_end_closes_the_pairing_connection() {
+    let fb = FakeBox::start(FakeBoxConfig {
+        pairing_window: Duration::from_millis(300),
+        ..FakeBoxConfig::default()
+    })
+    .unwrap();
+    // Without a pair.
+    fb.open_pairing();
+    let (idle, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    assert!(closed_soon(&idle));
+    // With a pair that waits: pair_failed with timeout, then the close.
+    fb.open_pairing();
+    let (waiting, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    send_pair(&waiting, 6);
+    assert!(matches!(
+        next_pair_push(&waiting),
+        Some(BoxMsg::PairFailed {
+            reason: PairFailReason::Timeout
+        })
+    ));
+    assert!(closed_soon(&waiting));
 }
 
 #[test]
@@ -938,13 +1032,18 @@ fn wipe_drops_waiting_pair_and_closes_window() {
         }
     }
     assert_eq!(failed, Some(PairFailReason::Closed));
+    // The connection closes after the pair_failed.
+    assert!(closed_soon(&conn));
     fb.press();
-    conn.request(Request::State, T).unwrap();
     assert!(fb.keys().is_empty());
     assert_eq!(
         Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap_err(),
         ClientError::Refused(IntroStatus::PairingClosed)
     );
+    // A new pairing connection works in the next window.
+    fb.open_pairing();
+    pair_with_press(&fb, "Next app").unwrap();
+    assert_eq!(fb.keys().len(), 1);
 }
 
 #[test]

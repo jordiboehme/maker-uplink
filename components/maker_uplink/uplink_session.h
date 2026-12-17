@@ -106,6 +106,10 @@ class Session {
   // answer. At most kMaxHeldPushes wait; more are dropped.
   void push(std::string_view json);
   void flush_held();
+  // The last message of this connection: held pushes go out, then json, then
+  // the close. The connection ends, so it does not wait for the end of a
+  // chunk's data frames.
+  void send_last(std::string_view json);
   // The handshake hash of this connection. All zero before the handshake,
   // after a failure and after the close.
   std::array<uint8_t, 32> handshake_hash() const;

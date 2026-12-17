@@ -363,24 +363,30 @@ impl Machine {
     }
 
     /// The 15 s press: forget every key and close every keyed connection, so
-    /// no session with a removed key goes on. Pairing connections stay. The
-    /// pairing window closes, and a pair that waits gets `pair_failed` with
-    /// `closed`.
+    /// no session with a removed key goes on. The pairing window closes, and
+    /// a pair that waits gets `pair_failed` with `closed`. Then every pairing
+    /// connection closes too.
     pub(crate) fn wipe_keys(&mut self) -> Vec<Out> {
         self.keys.clear();
         self.pairing_until = None;
-        let mut out: Vec<Out> = self
+        let keyed: Vec<ConnId> = self
             .conns
             .iter()
             .filter(|(_, c)| !c.pairing)
-            .map(|(&id, _)| Out::Close(id))
+            .map(|(&id, _)| id)
             .collect();
+        let mut out = Vec::new();
+        for id in keyed {
+            self.conns.remove(&id);
+            out.push(Out::Close(id));
+        }
         if let Some(p) = self.pending_pair.take() {
             out.push(Out::To(
                 p.conn,
                 json!({"type": "pair_failed", "reason": "closed"}),
             ));
         }
+        self.close_pairing(&mut out);
         out
     }
 
@@ -686,16 +692,15 @@ impl Machine {
         if self.pending_pair.is_some() {
             return error(req, "state", "A pairing already waits for the button.");
         }
+        // pair_failed is the last message of a pairing connection.
         if self.keys.len() >= MAX_KEYS {
-            out.push(Out::To(
-                conn,
-                json!({"type": "pair_failed", "reason": "full"}),
-            ));
+            self.last_to(conn, json!({"type": "pair_failed", "reason": "full"}), out);
         } else if !self.pairing_until.is_some_and(|t| now < t) {
-            out.push(Out::To(
+            self.last_to(
                 conn,
                 json!({"type": "pair_failed", "reason": "closed"}),
-            ));
+                out,
+            );
         } else {
             self.pending_pair = Some(PendingPair {
                 conn,
@@ -713,10 +718,7 @@ impl Machine {
             return;
         };
         if self.keys.len() >= MAX_KEYS {
-            out.push(Out::To(
-                conn,
-                json!({"type": "pair_failed", "reason": "full"}),
-            ));
+            self.last_to(conn, json!({"type": "pair_failed", "reason": "full"}), out);
             return;
         }
         let seed = Zeroizing::new(random::<32>());
@@ -741,11 +743,37 @@ impl Machine {
         if std::mem::take(&mut self.corrupt_next_ct) {
             ct[0] ^= 0x01;
         }
-        out.push(Out::To(
+        // paired is the last message of the pairing connection, and the
+        // window is closed now.
+        self.last_to(
             conn,
             json!({"type": "paired", "key_id": hex(&key_id),
                    "box_random": STANDARD.encode(box_random), "ct": STANDARD.encode(&ct)}),
-        ));
+            out,
+        );
+        self.close_pairing(out);
+    }
+
+    /// Send the last message of a connection, then close it.
+    fn last_to(&mut self, conn: ConnId, msg: Value, out: &mut Vec<Out>) {
+        self.conns.remove(&conn);
+        out.push(Out::To(conn, msg));
+        out.push(Out::Close(conn));
+    }
+
+    /// The window ended: close every pairing connection.
+    fn close_pairing(&mut self, out: &mut Vec<Out>) {
+        let ids: Vec<ConnId> = self
+            .conns
+            .iter()
+            .filter(|(_, c)| c.pairing)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            self.conns.remove(&id);
+            out.push(Out::Close(id));
+        }
+        self.pending_pair = None;
     }
 
     fn is_holder(&self, conn: ConnId) -> bool {
@@ -1262,6 +1290,8 @@ impl Machine {
                     json!({"type": "pair_failed", "reason": "timeout"}),
                 ));
             }
+            // The window ended: every pairing connection closes.
+            self.close_pairing(&mut out);
         }
 
         if self.state == State::Loaded
