@@ -2,6 +2,7 @@
 // state pushes.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -19,9 +20,10 @@ namespace {
 std::vector<uint8_t> bytes_of(const std::string &s) { return {s.begin(), s.end()}; }
 
 std::vector<uint8_t> intro(std::vector<uint8_t> versions, uint8_t key_byte = 1) {
-  std::vector<uint8_t> out = {'M', 'K', 'U', 'P', static_cast<uint8_t>(versions.size())};
-  out.insert(out.end(), versions.begin(), versions.end());
-  out.insert(out.end(), 16, key_byte);
+  std::vector<uint8_t> out(5 + versions.size() + 16, key_byte);
+  const uint8_t head[5] = {'M', 'K', 'U', 'P', static_cast<uint8_t>(versions.size())};
+  std::copy(head, head + 5, out.begin());
+  std::copy(versions.begin(), versions.end(), out.begin() + 5);
   return out;
 }
 

@@ -340,8 +340,8 @@ TEST_CASE("reader_gives_the_same_commands_as_the_check") {
 
 TEST_CASE("command_of_exactly_64k_is_whole") {
   TestDriver driver(1000);
-  Bytes raw(kMaxCommandBytes - 1, 'A');
-  raw.push_back(kEtx);
+  Bytes raw(kMaxCommandBytes, 'A');
+  raw.back() = kEtx;
   CHECK(raw.size() == kMaxCommandBytes);
   CHECK(check_raw(raw, driver).ok);
   const std::vector<Bytes> got = read_all(pack(raw));
@@ -351,8 +351,8 @@ TEST_CASE("command_of_exactly_64k_is_whole") {
 
 TEST_CASE("command_over_64k_fails") {
   TestDriver driver(1000);
-  Bytes raw(kMaxCommandBytes, 'A');
-  raw.push_back(kEtx);
+  Bytes raw(kMaxCommandBytes + 1, 'A');
+  raw.back() = kEtx;
   const CheckResult r = check_raw(raw, driver);
   CHECK(!r.ok);
   CHECK(r.reason == CheckFailure::BadCommand);

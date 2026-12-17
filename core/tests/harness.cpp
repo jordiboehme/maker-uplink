@@ -112,10 +112,9 @@ void TestApp::send_plaintext(std::span<const uint8_t> plaintext) {
 }
 
 void TestApp::send_plain(uint8_t kind, std::span<const uint8_t> payload) {
-  std::vector<uint8_t> plain;
-  plain.reserve(payload.size() + 1);
-  plain.push_back(kind);
-  plain.insert(plain.end(), payload.begin(), payload.end());
+  std::vector<uint8_t> plain(payload.size() + 1);
+  plain[0] = kind;
+  std::copy(payload.begin(), payload.end(), plain.begin() + 1);
   send_plaintext(plain);
 }
 
