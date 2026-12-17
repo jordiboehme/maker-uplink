@@ -277,4 +277,107 @@ TEST_CASE("started_run_ids_are_remembered_since_the_start_and_the_one_in_flash")
   check_ok(back.request(make_run("r1", 1).upload_json()));
 }
 
+TEST_CASE("power_off_in_every_state") {
+  // protocol.md "States": a started run comes back failed/interrupted, a run
+  // not started yet comes back idle/interrupted (dropped), failed, stopped and
+  // done survive, and other states come back as no_machine, then idle when
+  // the plotter connects. Nothing is ever started again.
+  struct Case {
+    const char *name;
+    BoxState before_plug;
+    BoxState after_plug;
+    const char *reason;  // nullptr: no reason
+    bool has_run;
+  };
+  const Case cases[] = {
+      {"idle", BoxState::NoMachine, BoxState::Idle, nullptr, false},
+      {"loading", BoxState::NoMachine, BoxState::Idle, "interrupted", true},
+      {"loaded", BoxState::NoMachine, BoxState::Idle, "interrupted", true},
+      {"running", BoxState::Failed, BoxState::Failed, "interrupted", true},
+      {"stalled", BoxState::Failed, BoxState::Failed, "interrupted", true},
+      {"paused", BoxState::Failed, BoxState::Failed, "interrupted", true},
+      {"sent", BoxState::Failed, BoxState::Failed, "interrupted", true},
+      {"done", BoxState::Done, BoxState::Done, nullptr, true},
+      {"failed", BoxState::Failed, BoxState::Failed, "write_error", true},
+      {"stopped", BoxState::Stopped, BoxState::Stopped, nullptr, true},
+      {"no_machine", BoxState::NoMachine, BoxState::Idle, nullptr, true},
+  };
+  for (const Case &c : cases) {
+    const std::string at = c.name;
+    CAPTURE(at);
+    TestBox box;
+    box.plug();
+    auto app = std::make_unique<TestApp>(box, test_key(1));
+    REQUIRE(app->request(hold_json("h1"))["type"] == "ok");
+    const TestRun run = make_run("r1", 3, 20000);
+    const auto stream_until = [&](BoxState s) {
+      REQUIRE(box.advance_until([&] {
+        for (uint32_t i : wants(app->pushes())) REQUIRE(send_chunk(*app, run, i)["type"] == "ok");
+        return box.state() == s;
+      }));
+    };
+    if (at == "loading") {
+      check_ok(app->request(run.upload_json()));
+      check_ok(send_chunk(*app, run, 0));
+      REQUIRE(box.state() == BoxState::Idle);
+      REQUIRE(view(box).chunk_next == 1u);
+    } else if (at != "idle") {
+      load(*app, run);
+      REQUIRE(box.state() == BoxState::Loaded);
+    }
+    if (at == "running" || at == "stalled" || at == "paused" || at == "sent" || at == "done" || at == "failed" ||
+        at == "stopped" || at == "no_machine") {
+      check_ok(app->request(run_req("start", "r1")));
+      REQUIRE(box.state() == BoxState::Running);
+    }
+    if (at == "stalled") REQUIRE(box.advance_until([&] { return box.state() == BoxState::Stalled; }));
+    if (at == "paused") check_ok(app->request(run_req("pause", "r1")));
+    if (at == "sent") stream_until(BoxState::Sent);
+    if (at == "done" || at == "no_machine") stream_until(BoxState::Done);
+    if (at == "failed") {
+      box.driver.fail_next_write();
+      REQUIRE(box.advance_until([&] { return box.state() == BoxState::Failed; }));
+    }
+    if (at == "stopped") check_ok(app->request(run_req("stop", "r1")));
+    if (at == "no_machine") box.unplug();
+    {
+      // The state that was on the box when the power went out.
+      const std::string want_state = at == "loading" ? "idle" : at;
+      REQUIRE(state_name(box.state()) == want_state);
+    }
+
+    app.reset();
+    box.restart();
+    StateView v = view(box);
+    CHECK(v.state == c.before_plug);
+    CHECK(v.reason == (c.reason ? std::optional<std::string>(c.reason) : std::nullopt));
+    CHECK(v.run_id == (c.has_run ? std::optional<std::string>("r1") : std::nullopt));
+    CHECK(!v.chunk_next);
+    const uint64_t offers = box.driver.offers();
+    box.plug();
+    box.advance(2000);
+    v = view(box);
+    CHECK(v.state == c.after_plug);
+    CHECK(v.reason == (c.reason ? std::optional<std::string>(c.reason) : std::nullopt));
+    CHECK(!v.chunk_next);
+    // Nothing goes to the plotter, and the run does not start again.
+    CHECK(box.driver.offers() == offers);
+    if (c.has_run) {
+      TestApp back(box, test_key(1));
+      check_ok(back.request(hold_json("h1")));
+      // A run that was never started cannot start now (it was dropped). A
+      // started one answers a repeat start with ok and no second effect.
+      const JsonDocument start = back.request(run_req("start", "r1"));
+      if (at == "loading" || at == "loaded") {
+        check_code(start, "state");
+      } else {
+        check_ok(start);
+      }
+      box.advance(1000);
+      CHECK(box.driver.offers() == offers);
+      CHECK(box.state() == c.after_plug);
+    }
+  }
+}
+
 TEST_SUITE_END();

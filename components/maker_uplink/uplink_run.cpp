@@ -393,6 +393,9 @@ void RunMachine::machine_disconnected(uint64_t now_ms) {
     case BoxState::Loaded:
     case BoxState::Done:
       if (loading_ && !started_) drop("unplugged");
+      // done is kept in flash; no_machine is not (it is stored as idle). So
+      // after a power loss the box comes back as no_machine, not as done.
+      if (state_ == BoxState::Done) save_ = true;
       state_ = BoxState::NoMachine;
       break;
     case BoxState::NoMachine:
