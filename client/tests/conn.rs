@@ -304,17 +304,8 @@ fn box_drop_wakes_waiters() {
 fn send_chunk_sends_its_frames() {
     let fb = with_key();
     let (conn, _) = Connection::open(fb.addr(), &keyed(KEY_ID, KEY), T).unwrap();
-    // Bytes that do not pack: a xorshift stream without ESC and ETX, then ETX.
-    let mut x = 0x2545_f491_u32;
-    let mut run: Vec<u8> = (0..100_000)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            (x % 251) as u8 + 4
-        })
-        .collect();
-    run.push(0x03);
+    // Bytes that do not pack, in commands of 1000 bytes.
+    let run = noise_run(100_000);
     let p = prepare_run(&run, Framing::Gpgl, 8 * 1024 * 1024, 2 * 1024 * 1024).unwrap();
     assert_eq!(p.chunks.len(), 1);
     let packed = p.chunks[0].packed.len();
@@ -477,7 +468,8 @@ fn paired_key_keeps_its_key_out_of_debug() {
     assert!(back == key);
 }
 
-/// Bytes that do not pack, without ESC and ETX, then ETX.
+/// Bytes that do not pack, in commands of 1000 bytes and ETX (a box takes a
+/// command of at most 64 KiB).
 fn noise_run(len: usize) -> Vec<u8> {
     let mut x = 0x2545_f491_u32;
     let mut run: Vec<u8> = (0..len)
@@ -485,9 +477,17 @@ fn noise_run(len: usize) -> Vec<u8> {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            (x % 251) as u8 + 4
+            // No `F` and no `T`, so no command starts with `FB` or `TB72`.
+            match (x % 251) as u8 + 4 {
+                b'F' | b'T' => b'G',
+                b => b,
+            }
         })
         .collect();
+    // A box takes commands of at most 64 KiB: an ETX after every 1000 bytes.
+    for at in (1000..run.len()).step_by(1000).rev() {
+        run.insert(at, 0x03);
+    }
     run.push(0x03);
     run
 }

@@ -319,6 +319,24 @@ fn bad_chunk_hash_fails_the_run() {
 }
 
 #[test]
+fn trailing_bytes_after_deflate_end_fail_the_chunk_check() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    hold(&conn, "h1", "Desk").unwrap();
+    upload(&conn, "r1", &p).unwrap();
+    let mut bad = p.chunks[0].clone();
+    bad.packed.push(0);
+    assert_eq!(
+        code(conn.send_chunk("r1", &bad, T).unwrap_err()),
+        ErrorCode::ChunkCheck
+    );
+    assert_eq!(fb.state().state, State::Idle);
+    assert!(fb.received().is_empty());
+}
+
+#[test]
 fn whole_run_hash_is_checked_at_the_last_chunk() {
     let fb = FakeBox::start(config()).unwrap();
     let conn = open(&fb);
@@ -560,6 +578,30 @@ fn pair_without_kem_is_refused() {
 }
 
 #[test]
+fn pair_checks_fields_before_kem() {
+    // As protocol.md says: a missing app_name, or a field of the wrong type,
+    // gets bad_request before the kem checks.
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    fb.open_pairing();
+    let (conn, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    let (ek, _) = kem::keygen([5; 64]);
+    let ek = STANDARD.encode(&ek);
+    for msg in [
+        json!({"type": "pair", "kem": "X", "ek": "AAAA"}),
+        json!({"type": "pair", "app_name": "a", "kem": 1024, "ek": ek}),
+        json!({"type": "pair", "app_name": "a", "kem": kem::KEM_NAME, "ek": 5}),
+        json!({"type": "pair", "app_name": 7, "kem": kem::KEM_NAME, "ek": ek}),
+    ] {
+        assert_eq!(
+            code(conn.request_json(obj(msg.clone()), T).unwrap_err()),
+            ErrorCode::BadRequest,
+            "{msg}"
+        );
+    }
+    assert!(!fb.wait_pair_pending(Duration::from_millis(50)));
+}
+
+#[test]
 fn pair_with_bad_ek_is_refused() {
     let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
     fb.open_pairing();
@@ -778,9 +820,17 @@ fn noise_run(len: usize) -> Vec<u8> {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            (x % 251) as u8 + 4
+            // No `F` and no `T`, so no command starts with `FB` or `TB72`.
+            match (x % 251) as u8 + 4 {
+                b'F' | b'T' => b'G',
+                b => b,
+            }
         })
         .collect();
+    // A box takes commands of at most 64 KiB: an ETX after every 1000 bytes.
+    for at in (1000..run.len()).step_by(1000).rev() {
+        run.insert(at, 0x03);
+    }
     run.push(0x03);
     run
 }
@@ -846,6 +896,176 @@ fn wiped_keys_are_unknown() {
         Connection::open(fb.addr(), &Credentials::Key(paired(KEY_ID, KEY)), T).unwrap_err(),
         ClientError::Refused(IntroStatus::UnknownKey)
     );
+}
+
+#[test]
+fn wipe_closes_keyed_connections() {
+    // A wipe takes access away: no session with a removed key goes on.
+    let fb = FakeBox::start(config()).unwrap();
+    let keyed = open(&fb);
+    let other = open_other(&fb);
+    fb.open_pairing();
+    let (pairing, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    fb.wipe_keys();
+    assert_eq!(
+        keyed.request(Request::State, T).unwrap_err(),
+        ClientError::Disconnected
+    );
+    assert_eq!(
+        other.request(Request::State, T).unwrap_err(),
+        ClientError::Disconnected
+    );
+    // The window closed, so the pairing connection closes too.
+    assert!(closed_soon(&pairing));
+    // A new window pairs as usual.
+    fb.open_pairing();
+    pair_with_press(&fb, "Next app").unwrap();
+    assert_eq!(fb.keys().len(), 1);
+}
+
+/// The box closed this connection (within the test timeout).
+fn closed_soon(conn: &Connection) -> bool {
+    wait_until(T, || {
+        matches!(
+            conn.request(Request::State, Duration::from_secs(1)),
+            Err(ClientError::Disconnected)
+        )
+    })
+}
+
+/// The next pairing push on this connection.
+fn next_pair_push(conn: &Connection) -> Option<BoxMsg> {
+    while let Ok(msg) = conn.pushes().recv_timeout(T) {
+        if matches!(msg, BoxMsg::Paired(_) | BoxMsg::PairFailed { .. }) {
+            return Some(msg);
+        }
+    }
+    None
+}
+
+fn send_pair(conn: &Connection, seed: u8) {
+    let (ek, _) = kem::keygen([seed; 64]);
+    conn.request(
+        Request::Pair {
+            app_name: "Test app".into(),
+            kem: kem::KEM_NAME.into(),
+            ek,
+        },
+        T,
+    )
+    .unwrap();
+}
+
+#[test]
+fn pairing_connection_closes_after_paired() {
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    fb.open_pairing();
+    let (conn, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    send_pair(&conn, 5);
+    assert!(fb.wait_pair_pending(T));
+    fb.press();
+    assert!(matches!(next_pair_push(&conn), Some(BoxMsg::Paired(_))));
+    assert!(closed_soon(&conn));
+    assert_eq!(fb.keys().len(), 1);
+}
+
+#[test]
+fn pairing_connection_closes_after_pair_failed_full() {
+    let keys = (1..=8u8).map(|i| paired([i; 16], [i; 32])).collect();
+    let fb = FakeBox::start(FakeBoxConfig {
+        keys,
+        ..FakeBoxConfig::default()
+    })
+    .unwrap();
+    fb.open_pairing();
+    let (conn, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    send_pair(&conn, 5);
+    assert!(matches!(
+        next_pair_push(&conn),
+        Some(BoxMsg::PairFailed {
+            reason: PairFailReason::Full
+        })
+    ));
+    assert!(closed_soon(&conn));
+}
+
+#[test]
+fn window_end_closes_the_pairing_connection() {
+    let fb = FakeBox::start(FakeBoxConfig {
+        pairing_window: Duration::from_millis(300),
+        ..FakeBoxConfig::default()
+    })
+    .unwrap();
+    // Without a pair.
+    fb.open_pairing();
+    let (idle, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    assert!(closed_soon(&idle));
+    // With a pair that waits: pair_failed with timeout, then the close.
+    fb.open_pairing();
+    let (waiting, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    send_pair(&waiting, 6);
+    assert!(matches!(
+        next_pair_push(&waiting),
+        Some(BoxMsg::PairFailed {
+            reason: PairFailReason::Timeout
+        })
+    ));
+    assert!(closed_soon(&waiting));
+}
+
+#[test]
+fn wipe_drops_waiting_pair_and_closes_window() {
+    // A pair sent before the wipe must not get a key after it.
+    let fb = FakeBox::start(FakeBoxConfig::default()).unwrap();
+    fb.open_pairing();
+    let (conn, _) = Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap();
+    let (ek, _) = kem::keygen([5; 64]);
+    conn.request(
+        Request::Pair {
+            app_name: "Test app".into(),
+            kem: kem::KEM_NAME.into(),
+            ek,
+        },
+        T,
+    )
+    .unwrap();
+    assert!(fb.wait_pair_pending(T));
+    fb.wipe_keys();
+    assert!(!fb.wait_pair_pending(Duration::from_millis(50)));
+    let mut failed = None;
+    while let Ok(msg) = conn.pushes().recv_timeout(T) {
+        if let BoxMsg::PairFailed { reason } = msg {
+            failed = Some(reason);
+            break;
+        }
+    }
+    assert_eq!(failed, Some(PairFailReason::Closed));
+    // The connection closes after the pair_failed.
+    assert!(closed_soon(&conn));
+    fb.press();
+    assert!(fb.keys().is_empty());
+    assert_eq!(
+        Connection::open(fb.addr(), &Credentials::Pairing, T).unwrap_err(),
+        ClientError::Refused(IntroStatus::PairingClosed)
+    );
+    // A new pairing connection works in the next window.
+    fb.open_pairing();
+    pair_with_press(&fb, "Next app").unwrap();
+    assert_eq!(fb.keys().len(), 1);
+}
+
+#[test]
+fn unpair_closes_every_connection_with_that_key() {
+    let fb = FakeBox::start(config()).unwrap();
+    let first = open(&fb);
+    let second = open(&fb);
+    let other = open_other(&fb);
+    first.request(Request::Unpair, T).unwrap();
+    assert_eq!(
+        second.request(Request::State, T).unwrap_err(),
+        ClientError::Disconnected
+    );
+    other.request(Request::State, T).unwrap();
 }
 
 #[test]
@@ -1120,6 +1340,20 @@ fn failed_check_while_loading_goes_to_idle() {
     assert_eq!(fb.state().state, State::Idle);
     assert_eq!(fb.state().reason.as_deref(), Some("run_check"));
     assert!(fb.received().is_empty());
+}
+
+#[test]
+fn power_cycle_keeps_the_hold() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    hold(&conn, "h1", "Desk").unwrap();
+    fb.power_cycle();
+    // The hold is in flash: another holder is busy, the holder holds again.
+    assert_eq!(
+        code(hold(&open_other(&fb), "h2", "Laptop").unwrap_err()),
+        ErrorCode::Busy
+    );
+    hold(&open(&fb), "h1", "Desk").unwrap();
 }
 
 #[test]
@@ -1640,4 +1874,235 @@ fn pair_with_tells_when_to_press() {
     .unwrap();
     assert_eq!(waits, 1);
     assert!(fb.keys().iter().any(|k| k.key_id == key.key_id));
+}
+
+#[test]
+fn empty_holder_id_gets_bad_request() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    assert_eq!(
+        code(hold(&conn, "", "Desk").unwrap_err()),
+        ErrorCode::BadRequest
+    );
+    hold(&conn, "h1", "Desk").unwrap();
+    let err = conn
+        .request(
+            Request::Release {
+                job_id: "job-h1".into(),
+                holder_id: String::new(),
+            },
+            T,
+        )
+        .unwrap_err();
+    assert_eq!(code(err), ErrorCode::BadRequest);
+}
+
+#[test]
+fn handshake_must_start_soon_after_the_intro() {
+    // A connection that sends a known key id and then nothing holds one of
+    // the 4 places only until the handshake time runs out (5 s on a real
+    // box), not for the 30 s idle time.
+    use std::io::{Read, Write};
+    let fb = FakeBox::start(FakeBoxConfig {
+        handshake_start: Duration::from_millis(300),
+        ..config()
+    })
+    .unwrap();
+    let intro = [b"MKUP".as_slice(), &[1, 1], &KEY_ID].concat();
+    let mut stalled = Vec::new();
+    for _ in 0..4 {
+        let mut raw = std::net::TcpStream::connect(fb.addr()).unwrap();
+        raw.write_all(&intro).unwrap();
+        let mut answer = [0u8; 8];
+        raw.read_exact(&mut answer).unwrap();
+        assert_eq!(answer[4], 0, "status ok");
+        stalled.push(raw);
+    }
+    // All 4 places are taken now.
+    assert_eq!(
+        Connection::open(fb.addr(), &Credentials::Key(paired(KEY_ID, KEY)), T).unwrap_err(),
+        ClientError::Refused(IntroStatus::Busy)
+    );
+    // The box closes them when the time ran out, long before the idle time.
+    let started = Instant::now();
+    for raw in &mut stalled {
+        raw.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut rest = Vec::new();
+        let closed = match raw.read_to_end(&mut rest) {
+            Ok(_) => true,
+            Err(e) => !matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+        };
+        assert!(closed, "the box kept the connection open");
+        assert!(rest.is_empty());
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The places are free again.
+    assert!(wait_until(T, || {
+        Connection::open(fb.addr(), &Credentials::Key(paired(KEY_ID, KEY)), T).is_ok()
+    }));
+}
+
+/// A run of one chunk that is this one command, packed by hand: the client
+/// cutter refuses a command over 64 KiB.
+fn one_command_chunk(command: &[u8]) -> maker_uplink_client::chunks::Chunk {
+    use sha2::Digest as _;
+    use std::io::Write;
+    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(command).unwrap();
+    maker_uplink_client::chunks::Chunk {
+        index: 0,
+        raw: 0..command.len(),
+        sha256: sha2::Sha256::digest(command).into(),
+        packed: enc.finish().unwrap(),
+    }
+}
+
+#[test]
+fn command_over_64_kib_fails_the_chunk_check() {
+    use sha2::Digest as _;
+    for (len, passes) in [(65536usize, true), (65537, false)] {
+        let fb = FakeBox::start(config()).unwrap();
+        let conn = open(&fb);
+        hold(&conn, "h1", "Desk").unwrap();
+        let mut command = vec![b'A'; len - 1];
+        command.push(0x03);
+        let chunk = one_command_chunk(&command);
+        conn.request_json(
+            obj(
+                json!({"type": "upload", "run_id": "r1", "name": "Long", "kind": "stream",
+                       "size": command.len(), "sha256": hex(&sha2::Sha256::digest(&command)),
+                       "chunks": 1}),
+            ),
+            T,
+        )
+        .unwrap();
+        let answer = conn.send_chunk("r1", &chunk, T);
+        if passes {
+            assert!(answer.is_ok(), "{len}: {answer:?}");
+            assert_eq!(fb.state().state, State::Loaded);
+        } else {
+            assert_eq!(code(answer.unwrap_err()), ErrorCode::ChunkCheck, "{len}");
+            let st = fb.state();
+            assert_eq!(st.state, State::Idle);
+            assert_eq!(st.reason.as_deref(), Some("chunk_check"));
+        }
+    }
+}
+
+#[test]
+fn a_repeat_reset_done_after_a_restart_gets_state() {
+    let fb = FakeBox::start(config()).unwrap();
+    let a = open(&fb);
+    let run = gpgl_run(20);
+    let p = prepare(&run, run.len() / 2 + 20);
+    fb.set_speed(0);
+    load(&a, "r1", &p);
+    run_req(&a, start("r1")).unwrap();
+    run_req(
+        &a,
+        Request::Stop {
+            run_id: "r1".into(),
+        },
+    )
+    .unwrap();
+    fb.plug_machine(false);
+    fb.plug_machine(true);
+    run_req(&a, reset_done("r1")).unwrap();
+    run_req(&a, reset_done("r1")).unwrap();
+    // The repeat works until the next upload or restart.
+    fb.power_cycle();
+    let b = open(&fb);
+    assert_eq!(
+        code(run_req(&b, reset_done("r1")).unwrap_err()),
+        ErrorCode::State
+    );
+}
+
+#[test]
+fn upload_without_a_plotter_names_the_plotter() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let p = prepare(&gpgl_run(5), 1 << 20);
+    hold(&conn, "h1", "Desk").unwrap();
+    fb.plug_machine(false);
+    match upload(&conn, "r1", &p).unwrap_err() {
+        ClientError::Box { code, message, .. } => {
+            assert_eq!(code, ErrorCode::State);
+            assert!(message.contains("plotter"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn started_run_ids_before_a_restart_are_forgotten_except_the_one_in_flash() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let run = gpgl_run(5);
+    let p = prepare(&run, 1 << 20);
+    for id in ["r1", "r2"] {
+        load(&conn, id, &p);
+        run_req(&conn, start(id)).unwrap();
+        assert!(fb.wait_state(State::Done, T));
+    }
+    fb.power_cycle();
+    let conn = open(&fb);
+    hold(&conn, "h1", "Desk").unwrap();
+    // r2 is the run in flash: still known. r1 was only in memory.
+    assert_eq!(code(upload(&conn, "r2", &p).unwrap_err()), ErrorCode::State);
+    upload(&conn, "r1", &p).unwrap();
+}
+
+#[test]
+fn release_without_job_id_is_a_bad_request() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    hold(&conn, "h1", "Desk").unwrap();
+    let no_job = obj(json!({"type": "release", "holder_id": "h1"}));
+    assert_eq!(
+        code(conn.request_json(no_job, T).unwrap_err()),
+        ErrorCode::BadRequest
+    );
+    // The hold is still there.
+    assert!(fb.state().holder.is_some());
+    let full = obj(json!({"type": "release", "job_id": "j1", "holder_id": "h1"}));
+    conn.request_json(full, T).unwrap();
+    assert!(fb.state().holder.is_none());
+}
+
+#[test]
+fn take_over_that_is_not_a_bool_is_a_bad_request() {
+    let fb = FakeBox::start(config()).unwrap();
+    let conn = open(&fb);
+    let with = |v: Value| {
+        obj(json!({"type": "hold", "job_id": "j1", "job_name": "Cards",
+                   "holder_id": "h1", "holder_name": "Desk", "take_over": v}))
+    };
+    for bad in [json!("yes"), json!(1), json!([true])] {
+        assert_eq!(
+            code(conn.request_json(with(bad.clone()), T).unwrap_err()),
+            ErrorCode::BadRequest,
+            "{bad}"
+        );
+    }
+    assert!(fb.state().holder.is_none());
+    // null is the same as a missing take_over.
+    conn.request_json(with(Value::Null), T).unwrap();
+    assert!(fb.state().holder.is_some());
+}
+
+#[test]
+fn holder_is_away_after_a_power_cycle() {
+    let fb = FakeBox::start(take_over_config(Duration::from_secs(3600))).unwrap();
+    let conn = open(&fb);
+    hold(&conn, "h1", "Desk").unwrap();
+    fb.power_cycle();
+    // No connection holds the box after the restart: away_s counts.
+    let other = open_other(&fb);
+    assert!(wait_until(T, || {
+        busy_away(hold(&other, "h2", "Laptop").unwrap_err()).is_some()
+    }));
 }

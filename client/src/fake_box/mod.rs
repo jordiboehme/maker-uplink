@@ -77,6 +77,10 @@ pub struct FakeBoxConfig {
     /// The box closes a connection after this long without a frame from the
     /// app. 30 s like the real box; shorter for tests.
     pub idle_close: Duration,
+    /// After the intro was accepted, the app must send the whole first
+    /// handshake message within this time, or the box closes the connection.
+    /// 5 s like the real box; shorter for tests.
+    pub handshake_start: Duration,
     /// Another app may take the box with `hold` and `take_over` when the
     /// holder had no connection holding it for this long and no run is
     /// active. 30 minutes like the real box; shorter for tests. A hold never
@@ -96,6 +100,7 @@ impl Default for FakeBoxConfig {
             keys: Vec::new(),
             driver: "test",
             idle_close: Duration::from_secs(30),
+            handshake_start: Duration::from_secs(5),
             take_over_after: Duration::from_secs(30 * 60),
             addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         }
@@ -144,7 +149,12 @@ impl FakeBox {
         let listener = bind_small_window(cfg.addr)?;
         let addr = listener.local_addr()?;
         let machine = Machine::new(&cfg, Instant::now());
-        let shared = Arc::new(Shared::new(machine, cfg.idle_close, cfg.slot_bytes));
+        let shared = Arc::new(Shared::new(
+            machine,
+            cfg.idle_close,
+            cfg.handshake_start,
+            cfg.slot_bytes,
+        ));
 
         let listener = {
             let shared = shared.clone();
@@ -203,9 +213,14 @@ impl FakeBox {
         });
     }
 
-    /// The 15 s press: forget every key. Open connections stay open.
+    /// The 15 s press: forget every key and close every keyed connection.
+    /// The pairing window closes, and every pairing connection with it (a
+    /// pair that waits gets `pair_failed` with `closed` first).
     pub fn wipe_keys(&self) {
-        self.shared.with(|inner| inner.machine.wipe_keys());
+        self.shared.with(|inner| {
+            let outs = inner.machine.wipe_keys();
+            inner.deliver(outs);
+        });
     }
 
     /// How fast the test plotter takes bytes. 0 holds it still, `u64::MAX`
@@ -233,10 +248,10 @@ impl FakeBox {
         self.shared.with(|inner| inner.machine.state_msg())
     }
 
-    /// Power off and on: every connection drops, the pairing window, the
-    /// holder and the waiting step are gone. A run that was running, stalled,
-    /// paused or sent is `failed` with the reason `interrupted`; a loaded run
-    /// is dropped. Keys and results stay.
+    /// Power off and on: every connection drops, the pairing window and the
+    /// waiting step are gone. A run that was running, stalled, paused or sent
+    /// is `failed` with the reason `interrupted`; a loaded run is dropped.
+    /// Keys, the hold, results and the reset mark stay.
     pub fn power_cycle(&self) {
         self.shared.with(|inner| {
             inner.drop_all();
